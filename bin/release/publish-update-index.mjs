@@ -198,6 +198,8 @@ export async function publishUpdateIndex({
   for (const tag of [withdraw, restore].filter(Boolean)) {
     parseVersion(tag);
     if (!isV1Tag(tag)) throw new Error('Withdraw/restore requires a v1 release tag');
+    if (maintenance && !/^v1\.14\.(0|[1-9]\d*)$/.test(tag))
+      throw new Error('Maintenance withdraw/restore requires a stable 1.14 release tag');
   }
   const releases = [];
   for (let page = 1; ; page++) {
