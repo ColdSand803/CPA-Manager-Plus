@@ -307,6 +307,16 @@ describe('update index publication', () => {
       expect(s.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
     }
   });
+  it.each([
+    { withdraw: 'v1.13.10' },
+    { restore: 'v1.13.10' },
+    { withdraw: 'v1.14.1-beta.1' },
+    { restore: 'v1.14.1-rc.1' },
+  ])('rejects out-of-line maintenance withdrawal/restore before writes: %j', async (options) => {
+    const s = scenario({ existing: true, maintenance: true, ...options });
+    await expect(s.run()).rejects.toThrow('Maintenance withdraw/restore requires a stable 1.14 release tag');
+    expect(s.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
+  });
   it('rejects cross-channel withdrawal before updating aliases', async () => {
     const s = scenario({ withdraw: 'v2.0.0-beta.2' });
     await expect(s.run()).rejects.toThrow('requires a v1 release tag');
