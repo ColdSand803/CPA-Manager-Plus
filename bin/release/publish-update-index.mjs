@@ -290,7 +290,16 @@ export async function publishUpdateIndex({
         throw new Error('Registry digest mismatch: ' + tag);
       digests.set(tag, digest);
     }
+  // The caller must serialize publication/recovery with the release workflow.
+  // Detect a stale plan before external mutations; this check is not a lock
+  // and cannot make registry/GitHub/index changes atomic.
+  const assertPinnedChannel = async () => {
+    const current = await api('/git/ref/heads/update-channel', 'GET', undefined, true);
+    if ((current?.object?.sha || null) !== (ref?.object?.sha || null))
+      throw new Error('Update-channel changed during verification; recompute publication plan');
+  };
   if (!dryRun) {
+    await assertPinnedChannel();
     for (const image of images)
       for (const [alias, tag] of Object.entries(aliases)) {
         exec(
@@ -310,6 +319,9 @@ export async function publishUpdateIndex({
       }
   }
   if (!maintenance && !dryRun && channels.stable) {
+    // Detect drift during alias writes before changing the global Latest.
+    // Any completed alias writes still require reconciliation on failure.
+    await assertPinnedChannel();
     const stable = releases.find((r) => r.tag_name === channels.stable.version);
     await api('/releases/' + stable.id, 'PATCH', { make_latest: 'true' });
     const latest = await api('/releases/latest');

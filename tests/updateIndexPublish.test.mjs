@@ -9,6 +9,8 @@ function scenario({
   tags = ['v1.14.0'],
   failImage = false,
   conflict = false,
+  driftAfterRead = false,
+  driftAfterAliases = false,
   existing = false,
   existingStableVersion = true,
   missingBaseTree = false,
@@ -91,14 +93,20 @@ function scenario({
     ...sharedFiles,
   };
   let publishedFiles;
+  let refReads = 0;
   let latest,
     remainingLatestTransportFailures = latestTransportFailures;
   const response = (body, status = 200) => new Response(JSON.stringify(body), { status });
   const fetchImpl = async (url, options = {}) => {
     const method = options.method || 'GET';
     calls.push({ url, method, body: options.body && JSON.parse(options.body) });
-    if (url.includes('/git/ref/heads/'))
+    if (url.includes('/git/ref/heads/')) {
+      refReads++;
+      const drift = (driftAfterRead && refReads > 1) ||
+        (driftAfterAliases && refReads > 2);
+      if (drift) return response({ object: { sha: 'new-ref' } });
       return existing ? response({ object: { sha: 'old-ref' } }) : response({}, 404);
+    }
     if (url.endsWith('/git/commits/old-ref') && method === 'GET')
       return response(missingBaseTree ? {} : { tree: { sha: baseTreeSha } });
     if (url.endsWith('/git/trees/' + baseTreeSha) && method === 'GET')
@@ -380,6 +388,18 @@ describe('update index publication', () => {
     await expect(s.run()).rejects.toThrow(error);
     expect(s.calls.some((c) => c.url?.includes('/git/trees'))).toBe(false);
     expect(s.calls.some((c) => c.docker?.includes('create'))).toBe(false);
+  });
+  it.each([false, true])('stops a stale publication plan before external writes (existing=%s)', async (existing) => {
+    const s = scenario({ existing, driftAfterRead: true });
+    await expect(s.run()).rejects.toThrow('Update-channel changed during verification');
+    expect(s.calls.some((c) => c.docker?.includes('create'))).toBe(false);
+    expect(s.calls.some((c) => c.method && c.method !== 'GET')).toBe(false);
+  });
+  it('does not advance GitHub Latest or index after drift during alias publication', async () => {
+    const s = scenario({ existing: true, driftAfterAliases: true });
+    await expect(s.run()).rejects.toThrow('Update-channel changed during verification');
+    expect(s.calls.some((c) => c.docker?.includes('create'))).toBe(true);
+    expect(s.calls.some((c) => c.method && c.method !== 'GET')).toBe(false);
   });
   it('retains the index if GitHub Latest does not match the stable target', async () => {
     const s = scenario({ latestMismatch: true });
