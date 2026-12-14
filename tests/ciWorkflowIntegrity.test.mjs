@@ -65,9 +65,10 @@ describe('GitHub Actions workflow integrity', () => {
 
     expect(workflow).toContain('pull_request_target:');
     expect(workflow).toContain('branches-ignore:');
-    expect(workflow).toMatch(/branches-ignore:\s*\n\s+- dev\s*\n\s+- v2/);
+    expect(workflow).toMatch(/branches-ignore:\s*\n\s+- dev\s*\n\s+- v2\s*\n\s+- v2-governance/);
     expect(workflow).toContain("github.event.pull_request.base.ref != 'dev'");
     expect(workflow).toContain("github.event.pull_request.base.ref != 'v2'");
+    expect(workflow).toContain("github.event.pull_request.base.ref != 'v2-governance'");
     expect(workflow).toContain(
       'github.event.pull_request.head.repo.full_name != github.repository'
     );
@@ -75,16 +76,106 @@ describe('GitHub Actions workflow integrity', () => {
     expect(targetJob).toContain('PR_TARGET_PRIVATE_KEY');
     expect(targetJob).toContain('permission-pull-requests: write');
     expect(targetJob).toContain('const targetsV2 = current.base.ref === "v2";');
-    expect(targetJob).toContain('targetsDev || targetsV2 || isDevPromotion');
+    expect(targetJob).toContain('const targetsV2Governance = current.base.ref === "v2-governance";');
+    expect(targetJob).toContain('targetsDev || targetsV2 || targetsV2Governance || isDevPromotion');
     expect(targetJob).toContain('github.rest.pulls.update');
     expect(targetJob).toContain('base: "dev"');
     expect(targetJob).not.toContain('actions/checkout@');
     expect(targetJob).not.toContain('github.event.pull_request.head.sha');
   });
 
-  it('documents dev and v2 as supported pull request targets', () => {
+  it('executes main-promotion retarget script accurately across allowed, disallowed, and stale-event cases', async () => {
+    const workflow = parse(readWorkflow('main-promotion.yml'));
+    const retargetStep = workflow.jobs.retarget.steps.find(
+      (step) => step.name === 'Retarget pull request to dev'
+    );
+    expect(retargetStep?.with?.script).toBeTypeOf('string');
+
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const runScript = new AsyncFunction('github', 'context', 'core', retargetStep.with.script);
+
+    const invoke = async ({ payloadBase, currentBase, headRepo = 'cpamp-hq/cpamp', headRef = 'feat/test' }) => {
+      const updates = [];
+      const infos = [];
+      const notices = [];
+      const failures = [];
+      const github = {
+        rest: {
+          pulls: {
+            async get({ owner, repo, pull_number }) {
+              expect({ owner, repo, pull_number }).toEqual({
+                owner: 'cpamp-hq',
+                repo: 'cpamp',
+                pull_number: 1374,
+              });
+              return {
+                data: {
+                  base: { ref: currentBase },
+                  head: { ref: headRef, repo: { full_name: headRepo } },
+                },
+              };
+            },
+            async update(params) {
+              updates.push(params);
+              return { data: { base: { ref: params.base } } };
+            },
+          },
+        },
+      };
+      const context = {
+        repo: { owner: 'cpamp-hq', repo: 'cpamp' },
+        payload: {
+          pull_request: {
+            number: 1374,
+            base: { ref: payloadBase ?? currentBase },
+          },
+        },
+      };
+      const core = {
+        info: (msg) => infos.push(msg),
+        notice: (msg) => notices.push(msg),
+        setFailed: (msg) => failures.push(msg),
+      };
+
+      await runScript(github, context, core);
+      return { updates, infos, notices, failures };
+    };
+
+    // Allowed integration targets and same-repo dev -> main promotion stay untouched.
+    for (const tc of [
+      { name: 'dev target', currentBase: 'dev' },
+      { name: 'v2 target', currentBase: 'v2' },
+      { name: 'v2-governance target', currentBase: 'v2-governance' },
+      { name: 'same-repo dev -> main promotion', currentBase: 'main', headRef: 'dev', headRepo: 'cpamp-hq/cpamp' },
+      { name: 'stale payload already retargeted to v2-governance', payloadBase: 'feat/unknown', currentBase: 'v2-governance' },
+      { name: 'stale payload already retargeted to v2', payloadBase: 'feat/unknown', currentBase: 'v2' },
+      { name: 'stale payload already retargeted to dev', payloadBase: 'feat/unknown', currentBase: 'dev' },
+    ]) {
+      const res = await invoke(tc);
+      expect(res.updates, tc.name).toEqual([]);
+      expect(res.failures, tc.name).toEqual([]);
+      expect(res.infos.length, tc.name).toBeGreaterThan(0);
+    }
+
+    // Disallowed targets (fork dev -> main, non-dev -> main, unknown base) retarget to dev.
+    for (const tc of [
+      { name: 'fork dev -> main', currentBase: 'main', headRef: 'dev', headRepo: 'external-fork/cpamp' },
+      { name: 'non-dev -> main', currentBase: 'main', headRef: 'feat/hotfix', headRepo: 'cpamp-hq/cpamp' },
+      { name: 'unknown target branch', currentBase: 'feat/other', headRef: 'feat/child' },
+    ]) {
+      const res = await invoke(tc);
+      expect(res.failures, tc.name).toEqual([]);
+      expect(res.updates, tc.name).toEqual([
+        { owner: 'cpamp-hq', repo: 'cpamp', pull_number: 1374, base: 'dev' },
+      ]);
+      expect(res.notices.length, tc.name).toBe(1);
+    }
+  });
+
+  it('documents dev, v2, and v2-governance as supported pull request targets', () => {
     expect(pullRequestTemplate).toContain('Community and 1.x maintenance PRs must target `dev`');
     expect(pullRequestTemplate).toContain('Approved v2 implementation\n> PRs target `v2`');
+    expect(pullRequestTemplate).toContain('`v2-governance`');
   });
 
   it('keeps the main promotion check on the pull request merge commit', () => {
