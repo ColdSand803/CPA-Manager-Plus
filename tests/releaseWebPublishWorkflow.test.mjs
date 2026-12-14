@@ -2,9 +2,10 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   authorizeReleaseDispatch,
+  runCli,
   validateDryRunRecord,
 } from '../bin/release/authorize-release-dispatch.mjs';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -270,5 +271,55 @@ describe('release dispatch authorization branch binding', () => {
         repository,
       })
     ).toThrow('not the expected successful dry-run');
+  });
+
+  it('emits structured JSON with ok, dryRunId, and tagCreated/tagReused from runCli', async () => {
+    const dryRun = makeDryRun({ releaseTag: 'v1.14.13', headBranch: 'maint/1.14' });
+    const envKeys = [
+      'RELEASE_ACTION',
+      'RELEASE_MODE',
+      'RELEASE_TAG',
+      'RELEASE_SHA',
+      'EXPECTED_SHA',
+      'EXPECTED_BRANCH',
+      'DRY_RUN_ID',
+      'CONFIRM_PUBLISH',
+      'GITHUB_RUN_ATTEMPT',
+      'GITHUB_REPOSITORY',
+      'GITHUB_TOKEN',
+    ];
+    const savedEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      Object.assign(process.env, {
+        RELEASE_ACTION: 'validate',
+        RELEASE_MODE: 'publish',
+        RELEASE_TAG: 'v1.14.13',
+        RELEASE_SHA: releaseSha,
+        EXPECTED_SHA: releaseSha,
+        EXPECTED_BRANCH: 'maint/1.14',
+        DRY_RUN_ID: String(dryRun.id),
+        CONFIRM_PUBLISH: 'true',
+        GITHUB_RUN_ATTEMPT: '1',
+        GITHUB_REPOSITORY: repository,
+        GITHUB_TOKEN: 'fixture-token',
+      });
+      await runCli({ fetchImpl: makeFetch(dryRun) });
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      const payload = JSON.parse(logSpy.mock.calls[0][0]);
+      expect(payload).toMatchObject({
+        ok: true,
+        mode: 'publish',
+        dryRunId: dryRun.id,
+        tagCreated: false,
+        tagReused: false,
+      });
+    } finally {
+      logSpy.mockRestore();
+      for (const key of envKeys) {
+        if (savedEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[key];
+      }
+    }
   });
 });

@@ -423,6 +423,12 @@ describe('GitHub Actions workflow integrity', () => {
 
     expect(preflightJob).toContain('git ls-remote --exit-code --heads origin maint/1.14');
     expect(preflightJob).not.toContain('+refs/heads/maint/1.14:refs/remotes/origin/maint/1.14 || true');
+    expect(preflightJob).toContain('elif [ "${ls_remote_status}" -eq 2 ]; then');
+    expect(preflightJob).toContain('git update-ref -d refs/remotes/origin/maint/1.14 || true');
+    expect(preflightJob).toContain('maint_ref_present=false');
+    expect(preflightJob).toContain(
+      'if [ "${EVENT_REF}" = "refs/heads/maint/1.14" ] && [ "${maint_ref_present}" != "true" ]; then'
+    );
     expect(preflightJob).toContain('refs/heads/maint/1.14');
     expect(preflightJob).toContain('--maintenance-ref origin/maint/1.14');
     expect(preflightJob).toContain('--main-ref origin/main --dev-ref origin/dev');

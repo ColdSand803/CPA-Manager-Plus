@@ -65,6 +65,9 @@ jobs:
           fetch-tags: true
 
       - name: Fetch protected branch refs
+        id: fetch_refs
+        env:
+          EVENT_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
           git fetch --no-tags origin \
@@ -72,13 +75,23 @@ jobs:
             +refs/heads/dev:refs/remotes/origin/dev
           ls_remote_status=0
           git ls-remote --exit-code --heads origin maint/1.14 >/dev/null || ls_remote_status=$?
+          maint_ref_present=false
           if [ "${ls_remote_status}" -eq 0 ]; then
             git fetch --no-tags origin \
               +refs/heads/maint/1.14:refs/remotes/origin/maint/1.14
-          elif [ "${ls_remote_status}" -ne 2 ]; then
+            maint_ref_present=true
+          elif [ "${ls_remote_status}" -eq 2 ]; then
+            git update-ref -d refs/remotes/origin/maint/1.14 || true
+            maint_ref_present=false
+          else
             echo "Failed to query origin/maint/1.14 (git ls-remote exit ${ls_remote_status})." >&2
             exit "${ls_remote_status}"
           fi
+          if [ "${EVENT_REF}" = "refs/heads/maint/1.14" ] && [ "${maint_ref_present}" != "true" ]; then
+            echo "origin/maint/1.14 is absent on remote; refusing to run maintenance release from ${EVENT_REF}." >&2
+            exit 1
+          fi
+          echo "maint_ref_present=${maint_ref_present}" >> "${GITHUB_OUTPUT}"
       - name: Resolve release context
         id: context
         shell: bash

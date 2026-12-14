@@ -184,7 +184,7 @@ export const authorizeReleaseDispatch = async ({
   };
 };
 
-const runCli = async () => {
+export const runCli = async ({ fetchImpl = fetch } = {}) => {
   try {
     const mode = process.env.RELEASE_MODE || '';
     const result = await authorizeReleaseDispatch({
@@ -199,7 +199,9 @@ const runCli = async () => {
       runAttempt: process.env.GITHUB_RUN_ATTEMPT || '1',
       repository: process.env.GITHUB_REPOSITORY || '',
       token: process.env.GITHUB_TOKEN || '',
+      fetchImpl,
     });
+    console.log(JSON.stringify({ ok: true, ...result }, null, 2));
   } catch (error) {
     console.error(
       `Release dispatch authorization failed: ${error instanceof Error ? error.message : String(error)}`
