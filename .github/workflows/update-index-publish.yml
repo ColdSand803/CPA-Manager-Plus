@@ -1,23 +1,5 @@
 name: Publish verified update channels
 on:
-  workflow_dispatch:
-    inputs:
-      withdraw_release:
-        description: 'Release tag to withdraw from update channels'
-        type: string
-        default: ''
-      restore_release:
-        description: 'Withdrawn release tag to restore to update channels'
-        type: string
-        default: ''
-      maintenance:
-        description: 'Run in v1.14.z maintenance mode (preserve existing v2 stable alias)'
-        type: boolean
-        default: false
-      dry_run:
-        description: 'Compute and print the update index without mutating tags or update-channel'
-        type: boolean
-        default: false
   workflow_call:
     inputs:
       withdraw_release:

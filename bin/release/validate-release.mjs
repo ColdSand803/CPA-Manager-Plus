@@ -245,15 +245,21 @@ export const validateReleaseTopology = ({
       );
     }
     const maintenanceSha = resolveCommit(git, maintenanceRef);
-    if (requireTagRef && resolveCommit(git, `refs/tags/${tag}`) !== candidateSha) {
-      fail(`Tag ${tag} does not point to the candidate release commit ${candidateSha}`);
-    }
-    try {
-      git(['merge-base', '--is-ancestor', candidateSha, maintenanceSha]);
-    } catch {
-      fail(
-        `Candidate ${candidateSha} is not an ancestor of ${maintenanceRef} (${maintenanceSha})`
-      );
+    if (!requireTagRef) {
+      if (candidateSha !== maintenanceSha) {
+        fail(`Candidate ${candidateSha} is not the current ${maintenanceRef} ${maintenanceSha}`);
+      }
+    } else {
+      if (resolveCommit(git, `refs/tags/${tag}`) !== candidateSha) {
+        fail(`Tag ${tag} does not point to the candidate release commit ${candidateSha}`);
+      }
+      try {
+        git(['merge-base', '--is-ancestor', candidateSha, maintenanceSha]);
+      } catch {
+        fail(
+          `Candidate ${candidateSha} is not an ancestor of ${maintenanceRef} (${maintenanceSha})`
+        );
+      }
     }
     return {
       tag,

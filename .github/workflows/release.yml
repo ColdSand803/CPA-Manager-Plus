@@ -70,9 +70,15 @@ jobs:
           git fetch --no-tags origin \
             +refs/heads/main:refs/remotes/origin/main \
             +refs/heads/dev:refs/remotes/origin/dev
-          git fetch --no-tags origin \
-            +refs/heads/maint/1.14:refs/remotes/origin/maint/1.14 || true
-
+          ls_remote_status=0
+          git ls-remote --exit-code --heads origin maint/1.14 >/dev/null || ls_remote_status=$?
+          if [ "${ls_remote_status}" -eq 0 ]; then
+            git fetch --no-tags origin \
+              +refs/heads/maint/1.14:refs/remotes/origin/maint/1.14
+          elif [ "${ls_remote_status}" -ne 2 ]; then
+            echo "Failed to query origin/maint/1.14 (git ls-remote exit ${ls_remote_status})." >&2
+            exit "${ls_remote_status}"
+          fi
       - name: Resolve release context
         id: context
         shell: bash
@@ -175,9 +181,9 @@ jobs:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
       RELEASE_SHA: ${{ github.sha }}
       EXPECTED_SHA: ${{ inputs.expected_sha }}
+      EXPECTED_BRANCH: ${{ needs.preflight.outputs.maintenance == 'true' && 'maint/1.14' || 'main' }}
       DRY_RUN_ID: ${{ inputs.dry_run_id }}
       CONFIRM_PUBLISH: ${{ inputs.confirm_publish }}
-
     steps:
       - name: Checkout release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

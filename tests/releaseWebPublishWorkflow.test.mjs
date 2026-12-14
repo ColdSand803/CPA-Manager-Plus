@@ -3,7 +3,10 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-
+import {
+  authorizeReleaseDispatch,
+  validateDryRunRecord,
+} from '../bin/release/authorize-release-dispatch.mjs';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const workflow = readFileSync(path.join(repoRoot, '.github', 'workflows', 'release.yml'), 'utf8');
 const recovery = readFileSync(path.join(repoRoot, '.github', 'workflows', 'release-publish-recovery.yml'), 'utf8');
@@ -35,7 +38,7 @@ describe('web release publish workflow', () => {
     expect(authorization).toContain('Publish dispatch requires expected_sha to match the exact main SHA');
     expect(authorization).toContain('Publish dispatch requires a successful dry_run_id');
     expect(authorization).toContain('The supplied run is not the expected successful dry-run');
-    expect(authorization).toContain("run?.head_branch !== 'main'");
+    expect(authorization).toContain('run?.head_branch !== expectedBranch');
     expect(authorization).toContain("run?.path !== releaseWorkflowPath");
     expect(authorization).toContain('confirmPublish !== true');
   });
@@ -131,5 +134,141 @@ describe('web release publish workflow', () => {
   it('keeps Telegram non-idempotent delivery out of release reruns', () => {
     expect(workflow).toContain('github.run_attempt == 1');
     expect(workflow).toContain('bash bin/release/send-telegram-release.sh');
+  });
+});
+
+describe('release dispatch authorization branch binding', () => {
+  const repository = 'cpamp-hq/cpamp';
+  const releaseSha = 'a'.repeat(40);
+  const makeDryRun = ({
+    releaseTag = 'v1.14.13',
+    headBranch = 'maint/1.14',
+    headSha = releaseSha,
+    workflowPath = '.github/workflows/release.yml',
+    workflowName = 'Build and Release',
+  } = {}) => ({
+    id: 4242,
+    path: workflowPath,
+    name: workflowName,
+    display_title: `Build and Release · dry-run · ${releaseTag}`,
+    event: 'workflow_dispatch',
+    status: 'completed',
+    conclusion: 'success',
+    head_sha: headSha,
+    head_branch: headBranch,
+    run_attempt: 1,
+    repository: { full_name: repository },
+    head_repository: { full_name: repository },
+  });
+
+  const makeFetch = (dryRun) => async (url) => {
+    if (url.includes('/git/ref/tags/')) return new Response('{}', { status: 404 });
+    if (url.endsWith(`/actions/runs/${dryRun.id}`)) {
+      return new Response(JSON.stringify(dryRun), { status: 200 });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  };
+
+  it('accepts a maint/1.14 dry-run for a maint/1.14 publish dispatch', async () => {
+    const dryRun = makeDryRun({ releaseTag: 'v1.14.13', headBranch: 'maint/1.14' });
+    const result = await authorizeReleaseDispatch({
+      action: 'validate',
+      mode: 'publish',
+      releaseTag: 'v1.14.13',
+      releaseSha,
+      expectedSha: releaseSha,
+      expectedBranch: 'maint/1.14',
+      dryRunId: String(dryRun.id),
+      confirmPublish: true,
+      repository,
+      token: 'fixture-token',
+      fetchImpl: makeFetch(dryRun),
+    });
+    expect(result).toMatchObject({
+      action: 'validate',
+      mode: 'publish',
+      dryRunId: dryRun.id,
+      dryRunAttempt: 1,
+    });
+  });
+
+  it('rejects reusing a main dry-run for a maint/1.14 publish dispatch', async () => {
+    const dryRun = makeDryRun({ releaseTag: 'v1.14.13', headBranch: 'main' });
+    await expect(
+      authorizeReleaseDispatch({
+        action: 'validate',
+        mode: 'publish',
+        releaseTag: 'v1.14.13',
+        releaseSha,
+        expectedSha: releaseSha,
+        expectedBranch: 'maint/1.14',
+        dryRunId: String(dryRun.id),
+        confirmPublish: true,
+        repository,
+        token: 'fixture-token',
+        fetchImpl: makeFetch(dryRun),
+      })
+    ).rejects.toThrow('not the expected successful dry-run');
+  });
+
+  it('rejects reusing a maint/1.14 dry-run for a main publish dispatch', async () => {
+    const dryRun = makeDryRun({ releaseTag: 'v1.14.13', headBranch: 'maint/1.14' });
+    await expect(
+      authorizeReleaseDispatch({
+        action: 'validate',
+        mode: 'publish',
+        releaseTag: 'v1.14.13',
+        releaseSha,
+        expectedSha: releaseSha,
+        expectedBranch: 'main',
+        dryRunId: String(dryRun.id),
+        confirmPublish: true,
+        repository,
+        token: 'fixture-token',
+        fetchImpl: makeFetch(dryRun),
+      })
+    ).rejects.toThrow('not the expected successful dry-run');
+  });
+
+  it('rejects mismatched SHA, version, ref, or workflow identity', () => {
+    expect(() =>
+      validateDryRunRecord({
+        run: makeDryRun({ headSha: 'b'.repeat(40) }),
+        releaseTag: 'v1.14.13',
+        releaseSha,
+        expectedBranch: 'maint/1.14',
+        repository,
+      })
+    ).toThrow('not the expected successful dry-run');
+
+    expect(() =>
+      validateDryRunRecord({
+        run: makeDryRun({ releaseTag: 'v1.14.12' }),
+        releaseTag: 'v1.14.13',
+        releaseSha,
+        expectedBranch: 'maint/1.14',
+        repository,
+      })
+    ).toThrow('not the expected successful dry-run');
+
+    expect(() =>
+      validateDryRunRecord({
+        run: makeDryRun({ headBranch: 'dev' }),
+        releaseTag: 'v1.14.13',
+        releaseSha,
+        expectedBranch: 'dev',
+        repository,
+      })
+    ).toThrow('Unsupported expected branch');
+
+    expect(() =>
+      validateDryRunRecord({
+        run: makeDryRun({ workflowPath: '.github/workflows/other.yml' }),
+        releaseTag: 'v1.14.13',
+        releaseSha,
+        expectedBranch: 'maint/1.14',
+        repository,
+      })
+    ).toThrow('not the expected successful dry-run');
   });
 });
