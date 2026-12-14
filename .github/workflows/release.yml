@@ -55,6 +55,9 @@ jobs:
       dry_run: ${{ steps.context.outputs.dry_run }}
       prerelease: ${{ steps.context.outputs.prerelease }}
       maintenance: ${{ steps.context.outputs.maintenance }}
+      pre_latest_state: ${{ steps.latest_guard.outputs.pre_latest_state }}
+      pre_latest_tag: ${{ steps.latest_guard.outputs.pre_latest_tag }}
+      pre_latest_id: ${{ steps.latest_guard.outputs.pre_latest_id }}
 
     steps:
       - name: Checkout release source
@@ -207,6 +210,120 @@ jobs:
           fi
           npm run --silent release:validate -- "${validation_args[@]}"
 
+      - name: Freeze pre-run GitHub Latest release
+        id: latest_guard
+        shell: bash
+        env:
+          MAINTENANCE: ${{ steps.context.outputs.maintenance }}
+          RELEASE_TAG: ${{ steps.context.outputs.release_tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ "${MAINTENANCE}" = "false" ]; then
+            {
+              echo "pre_latest_state="
+              echo "pre_latest_tag="
+              echo "pre_latest_id="
+            } >> "${GITHUB_OUTPUT}"
+            exit 0
+          elif [ "${MAINTENANCE}" != "true" ]; then
+            echo "Unexpected maintenance flag: ${MAINTENANCE:-<empty>}." >&2
+            exit 1
+          fi
+
+          latest_release_json="${RUNNER_TEMP}/pre-run-latest-release.json"
+          latest_code="$(curl \
+            --silent \
+            --show-error \
+            --output "${latest_release_json}" \
+            --write-out "%{http_code}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+
+          case "${latest_code}" in
+            200)
+              parsed_latest="$(node --input-type=module - "${latest_release_json}" "${RELEASE_TAG}" <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import { validateLatestReleasePayload } from './bin/release/verify-published-release.mjs';
+
+          const [latestPath, targetTag] = process.argv.slice(2);
+          const payload = JSON.parse(readFileSync(latestPath, 'utf8'));
+          if (payload && payload.draft === true) {
+            throw new Error('GitHub Latest Release response must not be a draft');
+          }
+          const { tag, id } = validateLatestReleasePayload(payload);
+          if (/[\r\n]/.test(tag)) {
+            throw new Error('GitHub Latest Release tag_name must not contain newlines');
+          }
+          if (tag === targetTag) {
+            throw new Error(`Maintenance release ${targetTag} is already GitHub Latest before publication`);
+          }
+          process.stdout.write(`${id}\n${tag}`);
+          NODE
+          )"
+              {
+                IFS= read -r pre_latest_id
+                IFS= read -r pre_latest_tag
+              } <<< "${parsed_latest}"
+              if [ -z "${pre_latest_tag}" ] || ! [[ "${pre_latest_id}" =~ ^[1-9][0-9]*$ ]]; then
+                echo "Pre-run GitHub Latest Release produced invalid frozen identity." >&2
+                exit 1
+              fi
+              {
+                echo "pre_latest_state=present"
+                echo "pre_latest_tag=${pre_latest_tag}"
+                echo "pre_latest_id=${pre_latest_id}"
+              } >> "${GITHUB_OUTPUT}"
+              ;;
+            404)
+              page=1
+              page_count=0
+              while [ "${page}" -le 20 ]; do
+                release_page_json="${RUNNER_TEMP}/pre-run-releases-${page}.json"
+                releases_code="$(curl \
+                  --silent \
+                  --show-error \
+                  --output "${release_page_json}" \
+                  --write-out "%{http_code}" \
+                  --header "Accept: application/vnd.github+json" \
+                  --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+                  --header "X-GitHub-Api-Version: 2022-11-28" \
+                  "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases?per_page=100&page=${page}")"
+                if [ "${releases_code}" != "200" ]; then
+                  echo "GitHub Releases lookup failed while verifying absent Latest with HTTP ${releases_code}." >&2
+                  exit 1
+                fi
+                node bin/release/verify-published-release.mjs \
+                  --mode check-no-v2-stable \
+                  --releases-json "${release_page_json}" \
+                  --context missing-latest
+                page_count="$(jq 'if type == "array" then length else error("expected array") end' "${release_page_json}")"
+                if [ "${page_count}" -lt 100 ]; then
+                  break
+                fi
+                page=$((page + 1))
+              done
+              if [ "${page}" -gt 20 ]; then
+                echo "GitHub Releases list exceeded the bounded scan while verifying absent Latest." >&2
+                exit 1
+              fi
+              {
+                echo "pre_latest_state=absent"
+                echo "pre_latest_tag="
+                echo "pre_latest_id="
+              } >> "${GITHUB_OUTPUT}"
+              ;;
+            *)
+              echo "Pre-run GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
+              exit 1
+              ;;
+          esac
+
   release_gate:
     name: Authorize release tag and publish mode
     needs: preflight
@@ -329,6 +446,9 @@ jobs:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
       DRY_RUN: ${{ needs.preflight.outputs.dry_run }}
       EXPECTED_MAINTENANCE: ${{ needs.preflight.outputs.maintenance }}
+      PRE_LATEST_STATE: ${{ needs.preflight.outputs.pre_latest_state }}
+      PRE_LATEST_TAG: ${{ needs.preflight.outputs.pre_latest_tag }}
+      PRE_LATEST_ID: ${{ needs.preflight.outputs.pre_latest_id }}
 
     steps:
       - name: Checkout release source
@@ -459,6 +579,24 @@ jobs:
                 --result-path "${verification_json}"
               )
               if [ "${EXPECTED_MAINTENANCE}" = "true" ] && [ "${verification_mode}" = "artifact" ]; then
+                case "${PRE_LATEST_STATE:-}" in
+                  present)
+                    if [ -z "${PRE_LATEST_TAG:-}" ] || ! [[ "${PRE_LATEST_ID:-}" =~ ^[1-9][0-9]*$ ]]; then
+                      echo "Frozen pre-run GitHub Latest metadata is missing or invalid." >&2
+                      exit 1
+                    fi
+                    ;;
+                  absent)
+                    if [ -n "${PRE_LATEST_TAG:-}" ] || [ -n "${PRE_LATEST_ID:-}" ]; then
+                      echo "Frozen pre-run GitHub Latest state is absent, but tag or id is non-empty." >&2
+                      exit 1
+                    fi
+                    ;;
+                  *)
+                    echo "Missing or invalid frozen pre-run GitHub Latest state: ${PRE_LATEST_STATE:-<empty>}." >&2
+                    exit 1
+                    ;;
+                esac
                 latest_release_json="${RUNNER_TEMP}/latest-release.json"
                 latest_code="$(curl \
                   --silent \
@@ -472,8 +610,18 @@ jobs:
                 case "${latest_code}" in
                   200)
                     verify_args+=(--latest-release-json "${latest_release_json}")
+                    if [ "${PRE_LATEST_STATE}" = "present" ]; then
+                      verify_args+=(
+                        --expected-latest-tag "${PRE_LATEST_TAG}"
+                        --expected-latest-id "${PRE_LATEST_ID}"
+                      )
+                    fi
                     ;;
                   404)
+                    if [ "${PRE_LATEST_STATE}" = "present" ]; then
+                      echo "GitHub Latest Release disappeared during maintenance release: expected ${PRE_LATEST_TAG} (id ${PRE_LATEST_ID}), received HTTP 404." >&2
+                      exit 1
+                    fi
                     verify_args+=(--allow-no-latest-release)
                     ;;
                   *)
@@ -665,6 +813,24 @@ jobs:
             --allow-missing-assets false
           )
           if [ "${EXPECTED_MAINTENANCE}" = "true" ]; then
+            case "${PRE_LATEST_STATE:-}" in
+              present)
+                if [ -z "${PRE_LATEST_TAG:-}" ] || ! [[ "${PRE_LATEST_ID:-}" =~ ^[1-9][0-9]*$ ]]; then
+                  echo "Frozen pre-run GitHub Latest metadata is missing or invalid." >&2
+                  exit 1
+                fi
+                ;;
+              absent)
+                if [ -n "${PRE_LATEST_TAG:-}" ] || [ -n "${PRE_LATEST_ID:-}" ]; then
+                  echo "Frozen pre-run GitHub Latest state is absent, but tag or id is non-empty." >&2
+                  exit 1
+                fi
+                ;;
+              *)
+                echo "Missing or invalid frozen pre-run GitHub Latest state: ${PRE_LATEST_STATE:-<empty>}." >&2
+                exit 1
+                ;;
+            esac
             latest_release_json="${RUNNER_TEMP}/latest-release-uploaded.json"
             latest_code="$(curl \
               --silent \
@@ -678,8 +844,18 @@ jobs:
             case "${latest_code}" in
               200)
                 verify_args+=(--latest-release-json "${latest_release_json}")
+                if [ "${PRE_LATEST_STATE}" = "present" ]; then
+                  verify_args+=(
+                    --expected-latest-tag "${PRE_LATEST_TAG}"
+                    --expected-latest-id "${PRE_LATEST_ID}"
+                  )
+                fi
                 ;;
               404)
+                if [ "${PRE_LATEST_STATE}" = "present" ]; then
+                  echo "GitHub Latest Release disappeared during maintenance release: expected ${PRE_LATEST_TAG} (id ${PRE_LATEST_ID}), received HTTP 404." >&2
+                  exit 1
+                fi
                 verify_args+=(--allow-no-latest-release)
                 ;;
               *)
@@ -867,10 +1043,13 @@ jobs:
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
       EXPECTED_MAINTENANCE: ${{ needs.preflight.outputs.maintenance }}
+      PRE_LATEST_STATE: ${{ needs.preflight.outputs.pre_latest_state }}
+      PRE_LATEST_TAG: ${{ needs.preflight.outputs.pre_latest_tag }}
+      PRE_LATEST_ID: ${{ needs.preflight.outputs.pre_latest_id }}
 
     steps:
       - name: Checkout release source
-        if: needs.inspect_github_release.outputs.publish == 'true'
+        if: needs.inspect_github_release.outputs.publish == 'true' || needs.preflight.outputs.maintenance == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -889,6 +1068,102 @@ jobs:
           test -s dist/release/management.html
           test -s dist/release/release-notes.md
           test -n "$(find dist/release/native -type f -maxdepth 1 -print -quit)"
+
+      - name: Verify reused published maintenance GitHub Release
+        if: needs.inspect_github_release.outputs.publish != 'true' && needs.preflight.outputs.maintenance == 'true'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EXPECTED_PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+          RELEASE_ID: ${{ needs.inspect_github_release.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          if [ "${EXPECTED_MAINTENANCE}" != "true" ]; then
+            echo "Reused maintenance GitHub Release verification requires EXPECTED_MAINTENANCE=true." >&2
+            exit 1
+          fi
+          release_json="${RUNNER_TEMP}/reused-published-release.json"
+          http_code="$(curl \
+            --silent \
+            --show-error \
+            --output "${release_json}" \
+            --write-out "%{http_code}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}")"
+          if [ "${http_code}" != "200" ]; then
+            echo "Reused published GitHub Release lookup failed with HTTP ${http_code} for tag ${RELEASE_TAG}." >&2
+            exit 1
+          fi
+          actual_release_id="$(jq -r '.id // empty' "${release_json}")"
+          if [ -z "${RELEASE_ID}" ] || [ "${actual_release_id}" != "${RELEASE_ID}" ]; then
+            echo "Reused GitHub Release id mismatch: expected ${RELEASE_ID:-<empty>}, received ${actual_release_id:-<empty>}." >&2
+            exit 1
+          fi
+          verify_args=(
+            --mode metadata
+            --tag "${RELEASE_TAG}"
+            --body-path "docs/release-notes/${RELEASE_TAG}-zh.md"
+            --release-json "${release_json}"
+            --prerelease "${EXPECTED_PRERELEASE}"
+            --maintenance "${EXPECTED_MAINTENANCE}"
+          )
+          if [ "${EXPECTED_MAINTENANCE}" = "true" ]; then
+            case "${PRE_LATEST_STATE:-}" in
+              present)
+                if [ -z "${PRE_LATEST_TAG:-}" ] || ! [[ "${PRE_LATEST_ID:-}" =~ ^[1-9][0-9]*$ ]]; then
+                  echo "Frozen pre-run GitHub Latest metadata is missing or invalid." >&2
+                  exit 1
+                fi
+                ;;
+              absent)
+                if [ -n "${PRE_LATEST_TAG:-}" ] || [ -n "${PRE_LATEST_ID:-}" ]; then
+                  echo "Frozen pre-run GitHub Latest state is absent, but tag or id is non-empty." >&2
+                  exit 1
+                fi
+                ;;
+              *)
+                echo "Missing or invalid frozen pre-run GitHub Latest state: ${PRE_LATEST_STATE:-<empty>}." >&2
+                exit 1
+                ;;
+            esac
+            latest_release_json="${RUNNER_TEMP}/latest-release-reused.json"
+            latest_code="$(curl \
+              --silent \
+              --show-error \
+              --output "${latest_release_json}" \
+              --write-out "%{http_code}" \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+            case "${latest_code}" in
+              200)
+                verify_args+=(--latest-release-json "${latest_release_json}")
+                if [ "${PRE_LATEST_STATE}" = "present" ]; then
+                  verify_args+=(
+                    --expected-latest-tag "${PRE_LATEST_TAG}"
+                    --expected-latest-id "${PRE_LATEST_ID}"
+                  )
+                fi
+                ;;
+              404)
+                if [ "${PRE_LATEST_STATE}" = "present" ]; then
+                  echo "GitHub Latest Release disappeared during maintenance release: expected ${PRE_LATEST_TAG} (id ${PRE_LATEST_ID}), received HTTP 404." >&2
+                  exit 1
+                fi
+                verify_args+=(--allow-no-latest-release)
+                ;;
+              *)
+                echo "GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
+                exit 1
+                ;;
+            esac
+          fi
+          node bin/release/verify-published-release.mjs "${verify_args[@]}"
 
       - name: Reuse matching GitHub Release
         if: needs.inspect_github_release.outputs.publish != 'true'
@@ -964,6 +1239,24 @@ jobs:
             --allow-missing-assets false
           )
           if [ "${EXPECTED_MAINTENANCE}" = "true" ]; then
+            case "${PRE_LATEST_STATE:-}" in
+              present)
+                if [ -z "${PRE_LATEST_TAG:-}" ] || ! [[ "${PRE_LATEST_ID:-}" =~ ^[1-9][0-9]*$ ]]; then
+                  echo "Frozen pre-run GitHub Latest metadata is missing or invalid." >&2
+                  exit 1
+                fi
+                ;;
+              absent)
+                if [ -n "${PRE_LATEST_TAG:-}" ] || [ -n "${PRE_LATEST_ID:-}" ]; then
+                  echo "Frozen pre-run GitHub Latest state is absent, but tag or id is non-empty." >&2
+                  exit 1
+                fi
+                ;;
+              *)
+                echo "Missing or invalid frozen pre-run GitHub Latest state: ${PRE_LATEST_STATE:-<empty>}." >&2
+                exit 1
+                ;;
+            esac
             latest_release_json="${RUNNER_TEMP}/latest-release-published.json"
             latest_code="$(curl \
               --silent \
@@ -977,8 +1270,18 @@ jobs:
             case "${latest_code}" in
               200)
                 verify_args+=(--latest-release-json "${latest_release_json}")
+                if [ "${PRE_LATEST_STATE}" = "present" ]; then
+                  verify_args+=(
+                    --expected-latest-tag "${PRE_LATEST_TAG}"
+                    --expected-latest-id "${PRE_LATEST_ID}"
+                  )
+                fi
                 ;;
               404)
+                if [ "${PRE_LATEST_STATE}" = "present" ]; then
+                  echo "GitHub Latest Release disappeared during maintenance release: expected ${PRE_LATEST_TAG} (id ${PRE_LATEST_ID}), received HTTP 404." >&2
+                  exit 1
+                fi
                 verify_args+=(--allow-no-latest-release)
                 ;;
               *)
@@ -1026,6 +1329,24 @@ jobs:
             --allow-missing-assets false
           )
           if [ "${EXPECTED_MAINTENANCE}" = "true" ]; then
+            case "${PRE_LATEST_STATE:-}" in
+              present)
+                if [ -z "${PRE_LATEST_TAG:-}" ] || ! [[ "${PRE_LATEST_ID:-}" =~ ^[1-9][0-9]*$ ]]; then
+                  echo "Frozen pre-run GitHub Latest metadata is missing or invalid." >&2
+                  exit 1
+                fi
+                ;;
+              absent)
+                if [ -n "${PRE_LATEST_TAG:-}" ] || [ -n "${PRE_LATEST_ID:-}" ]; then
+                  echo "Frozen pre-run GitHub Latest state is absent, but tag or id is non-empty." >&2
+                  exit 1
+                fi
+                ;;
+              *)
+                echo "Missing or invalid frozen pre-run GitHub Latest state: ${PRE_LATEST_STATE:-<empty>}." >&2
+                exit 1
+                ;;
+            esac
             latest_release_json="${RUNNER_TEMP}/latest-release-existing.json"
             latest_code="$(curl \
               --silent \
@@ -1039,8 +1360,18 @@ jobs:
             case "${latest_code}" in
               200)
                 verify_args+=(--latest-release-json "${latest_release_json}")
+                if [ "${PRE_LATEST_STATE}" = "present" ]; then
+                  verify_args+=(
+                    --expected-latest-tag "${PRE_LATEST_TAG}"
+                    --expected-latest-id "${PRE_LATEST_ID}"
+                  )
+                fi
                 ;;
               404)
+                if [ "${PRE_LATEST_STATE}" = "present" ]; then
+                  echo "GitHub Latest Release disappeared during maintenance release: expected ${PRE_LATEST_TAG} (id ${PRE_LATEST_ID}), received HTTP 404." >&2
+                  exit 1
+                fi
                 verify_args+=(--allow-no-latest-release)
                 ;;
               *)

@@ -6,13 +6,16 @@ import { fileURLToPath } from 'node:url';
 import { generateReleaseInfo } from '../bin/release/generate-release-info.mjs';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  assertNoPublishedV2StableRelease,
   buildExpectedReleaseAssets,
   expectedReleaseAssetNames,
+  findPublishedV2StableRelease,
+  isV2StableTag,
+  validateLatestReleasePayload,
   verifyDraftRelease,
   verifyPublishedRelease,
   verifyPublishedReleaseMetadata,
 } from '../bin/release/verify-published-release.mjs';
-
 const tag = 'v1.2.3-beta.1';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const temporaryDirectories = [];
@@ -797,5 +800,448 @@ describe('published release verification', () => {
         ])
       ).toThrow();
     }
+  });
+
+  it('preserves frozen GitHub Latest identity and fails closed on disappearance or drift (T03, T04)', () => {
+    const maintTag = 'v1.14.13';
+    const fixtureDir = makeReleaseFixture(maintTag);
+    const assets = buildExpectedReleaseAssets(fixtureDir, maintTag);
+    const maintPublished = makePublishedRelease({
+      assets,
+      overrides: { id: 11413, tag_name: maintTag, prerelease: false },
+    });
+    const maintDraft = makeDraftRelease({
+      assets,
+      overrides: { id: 11413, tag_name: maintTag, prerelease: false },
+    });
+    const frozenLatest = { id: 100, tag_name: 'v2.0.0' };
+
+    // Exact frozen Latest preservation passes across artifact and metadata modes.
+    expect(
+      verifyPublishedRelease({
+        release: maintPublished,
+        tag: maintTag,
+        prerelease: false,
+        body: '# Release\n',
+        assets,
+        maintenance: true,
+        latestRelease: frozenLatest,
+        expectedLatestTag: 'v2.0.0',
+        expectedLatestId: 100,
+      })
+    ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
+
+    expect(
+      verifyPublishedReleaseMetadata({
+        release: maintPublished,
+        tag: maintTag,
+        prerelease: false,
+        body: '# Release\n',
+        maintenance: true,
+        latestRelease: frozenLatest,
+        expectedLatestTag: 'v2.0.0',
+        expectedLatestId: 100,
+      })
+    ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
+
+    // Draft release still validates expectedLatest option integrity without requiring live Latest.
+    expect(
+      verifyDraftRelease({
+        release: maintDraft,
+        tag: maintTag,
+        prerelease: false,
+        body: '# Release\n',
+        assets,
+        maintenance: true,
+        latestRelease: null,
+        expectedLatestTag: 'v2.0.0',
+        expectedLatestId: 100,
+      })
+    ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
+
+    // T03: Pre-run Latest existed -> Latest disappears (null/undefined) -> fail closed.
+    for (const missingLatest of [null, undefined]) {
+      expect(() =>
+        verifyPublishedRelease({
+          release: maintPublished,
+          tag: maintTag,
+          prerelease: false,
+          body: '# Release\n',
+          assets,
+          maintenance: true,
+          latestRelease: missingLatest,
+          expectedLatestTag: 'v2.0.0',
+          expectedLatestId: 100,
+        })
+      ).toThrow('GitHub Latest Release disappeared during maintenance release v1.14.13');
+
+      expect(() =>
+        verifyPublishedReleaseMetadata({
+          release: maintPublished,
+          tag: maintTag,
+          prerelease: false,
+          body: '# Release\n',
+          maintenance: true,
+          latestRelease: missingLatest,
+          expectedLatestTag: 'v2.0.0',
+          expectedLatestId: 100,
+        })
+      ).toThrow('GitHub Latest Release disappeared during maintenance release v1.14.13');
+    }
+
+    // T04: Pre-run Latest existed (v2.0.0, id=100) -> Latest drifts to another release -> fail closed.
+    for (const driftedLatest of [
+      { id: 90, tag_name: 'v1.14.12' },
+      { id: 101, tag_name: 'v2.0.0' },
+      { id: 100, tag_name: 'v2.0.1' },
+    ]) {
+      expect(() =>
+        verifyPublishedRelease({
+          release: maintPublished,
+          tag: maintTag,
+          prerelease: false,
+          body: '# Release\n',
+          assets,
+          maintenance: true,
+          latestRelease: driftedLatest,
+          expectedLatestTag: 'v2.0.0',
+          expectedLatestId: 100,
+        })
+      ).toThrow('GitHub Latest Release drifted during maintenance release v1.14.13');
+
+      expect(() =>
+        verifyPublishedReleaseMetadata({
+          release: maintPublished,
+          tag: maintTag,
+          prerelease: false,
+          body: '# Release\n',
+          maintenance: true,
+          latestRelease: driftedLatest,
+          expectedLatestTag: 'v2.0.0',
+          expectedLatestId: 100,
+        })
+      ).toThrow('GitHub Latest Release drifted during maintenance release v1.14.13');
+    }
+
+    // Non-promotion invariant always applies even if expectedLatestTag/Id were misconfigured.
+    expect(() =>
+      verifyPublishedRelease({
+        release: maintPublished,
+        tag: maintTag,
+        prerelease: false,
+        body: '# Release\n',
+        assets,
+        maintenance: true,
+        latestRelease: { id: 11413, tag_name: maintTag },
+        expectedLatestTag: maintTag,
+        expectedLatestId: 11413,
+      })
+    ).toThrow('Expected GitHub Latest must not match maintenance release');
+
+    expect(() =>
+      verifyPublishedRelease({
+        release: maintPublished,
+        tag: maintTag,
+        prerelease: false,
+        body: '# Release\n',
+        assets,
+        maintenance: true,
+        latestRelease: { id: 11413, tag_name: maintTag },
+        expectedLatestTag: 'v2.0.0',
+        expectedLatestId: 100,
+      })
+    ).toThrow('must not become GitHub Latest');
+
+    // Option pairing, type validation, and mutual exclusion with allowNoLatestRelease.
+    for (const [badOptions, expectedMessage] of [
+      [{ expectedLatestTag: 'v2.0.0' }, 'must be provided together'],
+      [{ expectedLatestId: 100 }, 'must be provided together'],
+      [{ expectedLatestTag: '', expectedLatestId: 100 }, 'must be a non-empty string'],
+      [{ expectedLatestTag: '   ', expectedLatestId: 100 }, 'must be a non-empty string'],
+      [{ expectedLatestTag: 'v2.0.0\nfoo', expectedLatestId: 100 }, 'must not contain newlines'],
+      [{ expectedLatestTag: 'v2.0.0', expectedLatestId: 0 }, 'must be a positive integer'],
+      [{ expectedLatestTag: 'v2.0.0', expectedLatestId: -1 }, 'must be a positive integer'],
+      [{ expectedLatestTag: 'v2.0.0', expectedLatestId: 100.5 }, 'must be a positive integer'],
+      [{ expectedLatestTag: 'v2.0.0', expectedLatestId: '100' }, 'must be a positive integer'],
+      [
+        { expectedLatestTag: 'v2.0.0', expectedLatestId: 100, allowNoLatestRelease: true },
+        'cannot be combined with --allow-no-latest-release',
+      ],
+    ]) {
+      expect(() =>
+        verifyPublishedRelease({
+          release: maintPublished,
+          tag: maintTag,
+          prerelease: false,
+          body: '# Release\n',
+          assets,
+          maintenance: true,
+          latestRelease: frozenLatest,
+          ...badOptions,
+        })
+      ).toThrow(expectedMessage);
+    }
+
+    // validateLatestReleasePayload enforces positive integer id and non-empty tag_name.
+    expect(validateLatestReleasePayload({ id: 100, tag_name: 'v2.0.0' })).toEqual({
+      id: 100,
+      tag: 'v2.0.0',
+    });
+    for (const badLatest of [
+      null,
+      [],
+      { id: 0, tag_name: 'v2.0.0' },
+      { id: -10, tag_name: 'v2.0.0' },
+      { id: '100', tag_name: 'v2.0.0' },
+      { id: 100, tag_name: '' },
+    ]) {
+      expect(() => validateLatestReleasePayload(badLatest)).toThrow(
+        'GitHub Latest Release response must'
+      );
+    }
+
+    // CLI verification for --expected-latest-tag and --expected-latest-id.
+    const cliTempDir = mkdtempSync(path.join(tmpdir(), 'cpamp-expected-latest-cli-'));
+    temporaryDirectories.push(cliTempDir);
+    const bodyPath = path.join(cliTempDir, 'body.md');
+    const releaseJsonPath = path.join(cliTempDir, 'release.json');
+    const latestJsonPath = path.join(cliTempDir, 'latest.json');
+    writeFileSync(bodyPath, '# Release\n');
+    writeFileSync(releaseJsonPath, JSON.stringify(maintPublished));
+    writeFileSync(latestJsonPath, JSON.stringify(frozenLatest));
+
+    const runCli = (args) =>
+      execFileSync(
+        'node',
+        [path.join(repoRoot, 'bin/release/verify-published-release.mjs'), ...args],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
+      );
+
+    expect(
+      runCli([
+        '--tag',
+        maintTag,
+        '--assets-dir',
+        fixtureDir,
+        '--body-path',
+        bodyPath,
+        '--release-json',
+        releaseJsonPath,
+        '--latest-release-json',
+        latestJsonPath,
+        '--expected-latest-tag',
+        'v2.0.0',
+        '--expected-latest-id',
+        '100',
+        '--prerelease',
+        'false',
+        '--maintenance',
+        'true',
+        '--allow-missing-assets',
+        'false',
+      ])
+    ).toContain('v1.14.13 has 9/9 checked assets');
+
+    // CLI T03: missing latest JSON with expected latest fails closed.
+    expect(() =>
+      runCli([
+        '--mode',
+        'metadata',
+        '--tag',
+        maintTag,
+        '--body-path',
+        bodyPath,
+        '--release-json',
+        releaseJsonPath,
+        '--expected-latest-tag',
+        'v2.0.0',
+        '--expected-latest-id',
+        '100',
+        '--prerelease',
+        'false',
+        '--maintenance',
+        'true',
+      ])
+    ).toThrow();
+
+    // CLI T04: drifted latest JSON fails closed.
+    writeFileSync(latestJsonPath, JSON.stringify({ id: 90, tag_name: 'v1.14.12' }));
+    expect(() =>
+      runCli([
+        '--mode',
+        'metadata',
+        '--tag',
+        maintTag,
+        '--body-path',
+        bodyPath,
+        '--release-json',
+        releaseJsonPath,
+        '--latest-release-json',
+        latestJsonPath,
+        '--expected-latest-tag',
+        'v2.0.0',
+        '--expected-latest-id',
+        '100',
+        '--prerelease',
+        'false',
+        '--maintenance',
+        'true',
+      ])
+    ).toThrow();
+
+    // CLI rejects unpaired, malformed, or conflicting expected-latest flags.
+    writeFileSync(latestJsonPath, JSON.stringify(frozenLatest));
+    for (const badCliArgs of [
+      ['--expected-latest-tag', 'v2.0.0'],
+      ['--expected-latest-id', '100'],
+      ['--expected-latest-tag', '', '--expected-latest-id', '100'],
+      ['--expected-latest-tag', 'v2.0.0', '--expected-latest-id', '0'],
+      ['--expected-latest-tag', 'v2.0.0', '--expected-latest-id', '-5'],
+      ['--expected-latest-tag', 'v2.0.0', '--expected-latest-id', '0100'],
+      ['--expected-latest-tag', 'v2.0.0', '--expected-latest-id', 'abc'],
+      [
+        '--expected-latest-tag',
+        'v2.0.0',
+        '--expected-latest-id',
+        '100',
+        '--allow-no-latest-release',
+      ],
+    ]) {
+      expect(() =>
+        runCli([
+          '--mode',
+          'metadata',
+          '--tag',
+          maintTag,
+          '--body-path',
+          bodyPath,
+          '--release-json',
+          releaseJsonPath,
+          '--latest-release-json',
+          latestJsonPath,
+          '--prerelease',
+          'false',
+          '--maintenance',
+          'true',
+          ...badCliArgs,
+        ])
+      ).toThrow();
+    }
+  });
+
+  it('detects published v2 stable releases for the post-GA fence (T01, T08)', () => {
+    expect(isV2StableTag('v2.0.0')).toBe(true);
+    expect(isV2StableTag('v2.1.3')).toBe(true);
+    expect(isV2StableTag('v2.0.0-beta.5')).toBe(false);
+    expect(isV2StableTag('v2.0.0-rc.1')).toBe(false);
+    expect(isV2StableTag('v1.14.12')).toBe(false);
+    expect(isV2StableTag('v2.00.0')).toBe(false);
+
+    // T08: Pre-GA releases (v1 stable, v2 prereleases, v2 draft, untagged draft) pass cleanly.
+    const preGaReleases = [
+      { id: 1, tag_name: 'v1.14.12', draft: false, prerelease: false },
+      { id: 2, tag_name: 'v2.0.0-beta.5', draft: false, prerelease: true },
+      { id: 3, tag_name: 'v2.0.0-rc.1', draft: false, prerelease: false },
+      { id: 4, tag_name: 'v2.0.0', draft: true, prerelease: false },
+      { id: 5, tag_name: 'v2.0.0', draft: false, prerelease: true },
+      { id: 6, tag_name: '', draft: true, prerelease: false },
+    ];
+    expect(findPublishedV2StableRelease(preGaReleases)).toBeNull();
+    expect(assertNoPublishedV2StableRelease(preGaReleases, { context: 'main-recovery' })).toEqual({
+      publishedV2StableFound: false,
+      inspectedReleases: 6,
+    });
+    expect(assertNoPublishedV2StableRelease(preGaReleases, { context: 'missing-latest' })).toEqual({
+      publishedV2StableFound: false,
+      inspectedReleases: 6,
+    });
+
+    // T01: Published non-draft non-prerelease v2.x.y blocks main recovery and missing-latest.
+    const postGaReleases = [
+      ...preGaReleases,
+      { id: 200, tag_name: 'v2.0.0', draft: false, prerelease: false },
+    ];
+    expect(findPublishedV2StableRelease(postGaReleases)).toMatchObject({
+      id: 200,
+      tag_name: 'v2.0.0',
+    });
+    expect(() =>
+      assertNoPublishedV2StableRelease(postGaReleases, { context: 'main-recovery' })
+    ).toThrow(
+      'Post-GA v1 recovery on refs/heads/main is blocked once a v2 stable release is published; use refs/heads/maint/1.14 for v1.14.z maintenance recovery.'
+    );
+    expect(() =>
+      assertNoPublishedV2StableRelease(postGaReleases, { context: 'missing-latest' })
+    ).toThrow(
+      'GitHub /releases/latest returned 404 while published v2 stable release v2.0.0 exists'
+    );
+
+    // Fail closed on malformed releases payloads and invalid context.
+    for (const badPayload of [
+      null,
+      {},
+      'invalid',
+      [null],
+      [{ tag_name: 'v2.0.0', draft: 'false', prerelease: false }],
+      [{ tag_name: 'v2.0.0', draft: false }],
+      [{ tag_name: '', draft: false, prerelease: false }],
+      [{ tag_name: 123, draft: false, prerelease: false }],
+    ]) {
+      expect(() => findPublishedV2StableRelease(badPayload)).toThrow();
+    }
+    expect(() =>
+      assertNoPublishedV2StableRelease(preGaReleases, { context: 'unknown' })
+    ).toThrow('--context must be main-recovery or missing-latest');
+
+    // CLI --mode check-no-v2-stable verification.
+    const cliTempDir = mkdtempSync(path.join(tmpdir(), 'cpamp-v2-fence-cli-'));
+    temporaryDirectories.push(cliTempDir);
+    const releasesJsonPath = path.join(cliTempDir, 'releases.json');
+    const runCli = (args) =>
+      execFileSync(
+        'node',
+        [path.join(repoRoot, 'bin/release/verify-published-release.mjs'), ...args],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
+      );
+
+    writeFileSync(releasesJsonPath, JSON.stringify(preGaReleases));
+    expect(
+      runCli([
+        '--mode',
+        'check-no-v2-stable',
+        '--releases-json',
+        releasesJsonPath,
+        '--context',
+        'main-recovery',
+      ])
+    ).toContain('No published v2 stable release found');
+
+    writeFileSync(releasesJsonPath, JSON.stringify(postGaReleases));
+    expect(() =>
+      runCli([
+        '--mode',
+        'check-no-v2-stable',
+        '--releases-json',
+        releasesJsonPath,
+        '--context',
+        'main-recovery',
+      ])
+    ).toThrow();
+    expect(() =>
+      runCli([
+        '--mode',
+        'check-no-v2-stable',
+        '--releases-json',
+        releasesJsonPath,
+        '--context',
+        'missing-latest',
+      ])
+    ).toThrow();
   });
 });

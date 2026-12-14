@@ -20,6 +20,111 @@ const normalizeBody = (body) =>
     .replace(/\r\n?/g, '\n')
     .trimEnd();
 const sha256DigestPattern = /^sha256:[0-9a-f]{64}$/i;
+export const v2StableTagPattern = /^v2\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+export const isV2StableTag = (tag) =>
+  typeof tag === 'string' && v2StableTagPattern.test(tag);
+
+export const findPublishedV2StableRelease = (releases) => {
+  if (!Array.isArray(releases)) {
+    fail('GitHub Releases response must be an array');
+  }
+  for (const release of releases) {
+    if (!isPlainObject(release)) {
+      fail('GitHub Releases response entries must be plain objects');
+    }
+    if (typeof release.draft !== 'boolean') {
+      fail('GitHub Releases response entry must include a boolean draft field');
+    }
+    if (typeof release.prerelease !== 'boolean') {
+      fail('GitHub Releases response entry must include a boolean prerelease field');
+    }
+    if (release.draft) {
+      if (
+        release.tag_name !== null &&
+        release.tag_name !== undefined &&
+        typeof release.tag_name !== 'string'
+      ) {
+        fail('GitHub Releases response entry must include a string tag_name');
+      }
+      continue;
+    }
+    if (typeof release.tag_name !== 'string' || release.tag_name.trim() === '') {
+      fail('Published GitHub Release entry must include a non-empty string tag_name');
+    }
+    if (!release.prerelease && isV2StableTag(release.tag_name)) {
+      return release;
+    }
+  }
+  return null;
+};
+
+export const assertNoPublishedV2StableRelease = (releases, { context = 'main-recovery' } = {}) => {
+  if (context !== 'main-recovery' && context !== 'missing-latest') {
+    fail('--context must be main-recovery or missing-latest');
+  }
+  const publishedV2Stable = findPublishedV2StableRelease(releases);
+  if (publishedV2Stable) {
+    if (context === 'missing-latest') {
+      fail(
+        `GitHub /releases/latest returned 404 while published v2 stable release ${publishedV2Stable.tag_name} exists; refusing to treat Latest as absent.`
+      );
+    }
+    fail(
+      `Post-GA v1 recovery on refs/heads/main is blocked once a v2 stable release is published; use refs/heads/maint/1.14 for v1.14.z maintenance recovery. (Observed published v2 stable release: ${publishedV2Stable.tag_name})`
+    );
+  }
+  return { publishedV2StableFound: false, inspectedReleases: releases.length };
+};
+
+export const validateLatestReleasePayload = (latestRelease) => {
+  if (!isPlainObject(latestRelease)) {
+    fail('GitHub Latest Release response must be a plain object');
+  }
+  if (typeof latestRelease.tag_name !== 'string' || latestRelease.tag_name.trim() === '') {
+    fail('GitHub Latest Release response must include a non-empty string tag_name');
+  }
+  if (
+    typeof latestRelease.id !== 'number' ||
+    !Number.isSafeInteger(latestRelease.id) ||
+    latestRelease.id <= 0
+  ) {
+    fail('GitHub Latest Release response must include a positive integer id');
+  }
+  return { tag: latestRelease.tag_name, id: latestRelease.id };
+};
+
+const validateExpectedLatestOptions = ({
+  expectedLatestTag = null,
+  expectedLatestId = null,
+  allowNoLatestRelease = false,
+}) => {
+  const hasExpectedTag = expectedLatestTag !== null && expectedLatestTag !== undefined;
+  const hasExpectedId = expectedLatestId !== null && expectedLatestId !== undefined;
+  if (hasExpectedTag !== hasExpectedId) {
+    fail('--expected-latest-tag and --expected-latest-id must be provided together');
+  }
+  if (!hasExpectedTag) return null;
+  if (typeof expectedLatestTag !== 'string' || expectedLatestTag.trim() === '') {
+    fail('--expected-latest-tag must be a non-empty string');
+  }
+  if (/[\r\n]/.test(expectedLatestTag)) {
+    fail('--expected-latest-tag must not contain newlines');
+  }
+  if (
+    typeof expectedLatestId !== 'number' ||
+    !Number.isSafeInteger(expectedLatestId) ||
+    expectedLatestId <= 0
+  ) {
+    fail('--expected-latest-id must be a positive integer');
+  }
+  if (allowNoLatestRelease) {
+    fail(
+      '--expected-latest-tag and --expected-latest-id cannot be combined with --allow-no-latest-release'
+    );
+  }
+  return { tag: expectedLatestTag, id: expectedLatestId };
+};
 
 export const expectedReleaseAssetNames = (tag) => {
   parseReleaseTag(tag);
@@ -86,8 +191,15 @@ const verifyReleaseIdentity = ({
   maintenance = false,
   latestRelease = null,
   allowNoLatestRelease = false,
+  expectedLatestTag = null,
+  expectedLatestId = null,
 }) => {
   parseReleaseTag(tag);
+  const expectedLatest = validateExpectedLatestOptions({
+    expectedLatestTag,
+    expectedLatestId,
+    allowNoLatestRelease,
+  });
   if (maintenance) {
     if (!v114MaintenanceTagPattern.test(tag)) {
       fail(`Maintenance verification requires canonical stable v1.14.z tag; received ${tag}`);
@@ -98,32 +210,47 @@ const verifyReleaseIdentity = ({
   }
   if (!release || typeof release !== 'object') fail('GitHub Release response must be an object');
   if (latestRelease !== null && latestRelease !== undefined) {
-    if (!isPlainObject(latestRelease)) {
-      fail('GitHub Latest Release response must be a plain object');
-    }
-    if (typeof latestRelease.tag_name !== 'string' || latestRelease.tag_name.trim() === '') {
-      fail('GitHub Latest Release response must include a non-empty string tag_name');
-    }
-    if (!Number.isInteger(latestRelease.id)) {
-      fail('GitHub Latest Release response must include an integer id');
-    }
+    validateLatestReleasePayload(latestRelease);
   }
   if (maintenance) {
     if (release.make_latest === 'true' || release.make_latest === true) {
       fail(`Maintenance release ${tag} must not be marked as GitHub Latest`);
     }
     if (!draft) {
+      if (expectedLatest) {
+        if (
+          expectedLatest.tag === tag ||
+          (release.id !== undefined && expectedLatest.id === release.id)
+        ) {
+          fail(`Expected GitHub Latest must not match maintenance release ${tag}`);
+        }
+        if (latestRelease === null || latestRelease === undefined) {
+          fail(
+            `GitHub Latest Release disappeared during maintenance release ${tag}: expected ${expectedLatest.tag} (id ${expectedLatest.id})`
+          );
+        }
+      }
       if (latestRelease === null || latestRelease === undefined) {
         if (!allowNoLatestRelease) {
           fail(
             'Published maintenance release verification requires --latest-release-json (or --allow-no-latest-release on observed HTTP 404)'
           );
         }
-      } else if (
-        latestRelease.tag_name === tag ||
-        (release.id !== undefined && latestRelease.id === release.id)
-      ) {
-        fail(`Maintenance release ${tag} must not become GitHub Latest`);
+      } else {
+        if (
+          latestRelease.tag_name === tag ||
+          (release.id !== undefined && latestRelease.id === release.id)
+        ) {
+          fail(`Maintenance release ${tag} must not become GitHub Latest`);
+        }
+        if (
+          expectedLatest &&
+          (latestRelease.tag_name !== expectedLatest.tag || latestRelease.id !== expectedLatest.id)
+        ) {
+          fail(
+            `GitHub Latest Release drifted during maintenance release ${tag}: expected ${expectedLatest.tag} (id ${expectedLatest.id}), observed ${latestRelease.tag_name} (id ${latestRelease.id})`
+          );
+        }
       }
     }
   }
@@ -229,6 +356,8 @@ export const verifyPublishedRelease = ({
   maintenance = false,
   latestRelease = null,
   allowNoLatestRelease = false,
+  expectedLatestTag = null,
+  expectedLatestId = null,
 }) => {
   verifyReleaseIdentity({
     release,
@@ -239,6 +368,8 @@ export const verifyPublishedRelease = ({
     maintenance,
     latestRelease,
     allowNoLatestRelease,
+    expectedLatestTag,
+    expectedLatestId,
   });
   return verifyReleaseAssets({ release, tag, assets, allowMissingAssets });
 };
@@ -253,6 +384,8 @@ export const verifyDraftRelease = ({
   maintenance = false,
   latestRelease = null,
   allowNoLatestRelease = false,
+  expectedLatestTag = null,
+  expectedLatestId = null,
 }) => {
   verifyReleaseIdentity({
     release,
@@ -263,6 +396,8 @@ export const verifyDraftRelease = ({
     maintenance,
     latestRelease,
     allowNoLatestRelease,
+    expectedLatestTag,
+    expectedLatestId,
   });
   return verifyReleaseAssets({
     release,
@@ -280,6 +415,8 @@ export const verifyPublishedReleaseMetadata = ({
   maintenance = false,
   latestRelease = null,
   allowNoLatestRelease = false,
+  expectedLatestTag = null,
+  expectedLatestId = null,
 }) => {
   verifyReleaseIdentity({
     release,
@@ -290,6 +427,8 @@ export const verifyPublishedReleaseMetadata = ({
     maintenance,
     latestRelease,
     allowNoLatestRelease,
+    expectedLatestTag,
+    expectedLatestId,
   });
   const actualAssets = sortedPublishedAssets(release);
   const expectedNames = expectedReleaseAssetNames(tag);
@@ -355,6 +494,17 @@ const booleanOption = (options, name, fallback = false) => {
   return value === 'true';
 };
 
+const parsePositiveIntegerOption = (value, name) => {
+  if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value)) {
+    fail(`--${name} must be a positive integer`);
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    fail(`--${name} must be a positive integer`);
+  }
+  return parsed;
+};
+
 const runCli = () => {
   const options = parseArguments(process.argv.slice(2));
   const allowed = new Set([
@@ -364,6 +514,10 @@ const runCli = () => {
     'release-json',
     'latest-release-json',
     'allow-no-latest-release',
+    'expected-latest-tag',
+    'expected-latest-id',
+    'releases-json',
+    'context',
     'prerelease',
     'maintenance',
     'mode',
@@ -373,16 +527,50 @@ const runCli = () => {
   const unknown = Object.keys(options).filter((key) => !allowed.has(key));
   if (unknown.length > 0) fail(`Unknown arguments: ${unknown.map((key) => `--${key}`).join(', ')}`);
 
+  const mode = options.mode || 'artifact';
+  if (mode === 'check-no-v2-stable') {
+    const allowedFenceOptions = new Set(['mode', 'releases-json', 'context']);
+    const unexpectedFenceOptions = Object.keys(options).filter(
+      (key) => !allowedFenceOptions.has(key)
+    );
+    if (unexpectedFenceOptions.length > 0) {
+      fail(
+        `Arguments not allowed for --mode check-no-v2-stable: ${unexpectedFenceOptions
+          .map((key) => `--${key}`)
+          .join(', ')}`
+      );
+    }
+    const releasesJsonPath = requiredOption(options, 'releases-json');
+    const releases = JSON.parse(readFileSync(releasesJsonPath, 'utf8'));
+    const context = options.context ?? 'main-recovery';
+    const result = assertNoPublishedV2StableRelease(releases, { context });
+    console.log(
+      `No published v2 stable release found in ${result.inspectedReleases} inspected release(s).`
+    );
+    return;
+  }
+  if (mode !== 'artifact' && mode !== 'draft' && mode !== 'metadata') {
+    fail('--mode must be artifact, draft, metadata, or check-no-v2-stable');
+  }
+  if (options['releases-json'] !== undefined || options.context !== undefined) {
+    fail('--releases-json and --context are only valid with --mode check-no-v2-stable');
+  }
+
   const tag = requiredOption(options, 'tag');
   const bodyPath = requiredOption(options, 'body-path');
   const releaseJsonPath = requiredOption(options, 'release-json');
   const prerelease = booleanOption(options, 'prerelease');
   const maintenance = booleanOption(options, 'maintenance', false);
   const allowNoLatestRelease = booleanOption(options, 'allow-no-latest-release', false);
-  const mode = options.mode || 'artifact';
-  if (mode !== 'artifact' && mode !== 'draft' && mode !== 'metadata') {
-    fail('--mode must be artifact, draft, or metadata');
+  const hasExpectedLatestTag = options['expected-latest-tag'] !== undefined;
+  const hasExpectedLatestId = options['expected-latest-id'] !== undefined;
+  if (hasExpectedLatestTag !== hasExpectedLatestId) {
+    fail('--expected-latest-tag and --expected-latest-id must be provided together');
   }
+  const expectedLatestTag = hasExpectedLatestTag ? options['expected-latest-tag'] : null;
+  const expectedLatestId = hasExpectedLatestId
+    ? parsePositiveIntegerOption(options['expected-latest-id'], 'expected-latest-id')
+    : null;
 
   const release = JSON.parse(readFileSync(releaseJsonPath, 'utf8'));
   const hasLatestReleaseJson = options['latest-release-json'] !== undefined;
@@ -403,6 +591,8 @@ const runCli = () => {
           maintenance,
           latestRelease,
           allowNoLatestRelease,
+          expectedLatestTag,
+          expectedLatestId,
         })
       : mode === 'draft'
         ? verifyDraftRelease({
@@ -415,6 +605,8 @@ const runCli = () => {
             maintenance,
             latestRelease,
             allowNoLatestRelease,
+            expectedLatestTag,
+            expectedLatestId,
           })
         : verifyPublishedRelease({
             release,
@@ -426,6 +618,8 @@ const runCli = () => {
             maintenance,
             latestRelease,
             allowNoLatestRelease,
+            expectedLatestTag,
+            expectedLatestId,
           });
 
   if (options['result-path']) {
