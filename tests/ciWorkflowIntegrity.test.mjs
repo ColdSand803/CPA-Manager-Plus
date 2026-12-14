@@ -364,4 +364,86 @@ describe('GitHub Actions workflow integrity', () => {
     expect(dependabotConfig).toContain('target-branch: dev');
     expect(dependabotConfig).toContain('interval: weekly');
   });
+
+  it('keeps update-index-publish.yml reusable-only and enforces protected recovery source refs', () => {
+    const publishText = readWorkflow('update-index-publish.yml');
+    const publishParsed = parse(publishText);
+
+    expect(publishParsed.on).not.toHaveProperty('workflow_dispatch');
+    expect(publishParsed.on).toHaveProperty('workflow_call');
+    expect(publishParsed.concurrency).toBeUndefined();
+    expect(publishParsed.on.workflow_call.inputs.maintenance).toMatchObject({
+      type: 'boolean',
+      default: false,
+    });
+    expect(publishParsed.on.workflow_call.inputs.dry_run).toMatchObject({
+      type: 'boolean',
+      default: false,
+    });
+
+    const publishJob = jobBlock(publishText, 'publish');
+    expect(publishJob).toContain('MAINTENANCE_MODE: ${{ inputs.maintenance }}');
+    expect(publishJob).toContain('DRY_RUN: ${{ inputs.dry_run }}');
+    expect(publishJob).toContain('publish_args+=(--maintenance)');
+    expect(publishJob).toContain('publish_args+=(--dry-run)');
+    expect(publishJob).toContain('node bin/release/publish-update-index.mjs');
+
+    const recoveryText = readWorkflow('update-index-recovery.yml');
+    const recoveryParsed = parse(recoveryText);
+    expect(recoveryParsed.concurrency).toEqual({
+      group: 'release-publish',
+      'cancel-in-progress': false,
+    });
+    expect(recoveryParsed.on.workflow_dispatch.inputs.maintenance).toMatchObject({
+      type: 'boolean',
+      default: false,
+    });
+    expect(recoveryParsed.on.workflow_dispatch.inputs.dry_run).toMatchObject({
+      type: 'boolean',
+      default: false,
+    });
+    expect(recoveryParsed.jobs.reconcile.needs).toBe('validate_source');
+    expect(recoveryParsed.jobs.reconcile.uses).toBe('./.github/workflows/update-index-publish.yml');
+    expect(recoveryParsed.jobs.reconcile.with).toMatchObject({
+      maintenance: '${{ inputs.maintenance }}',
+      dry_run: '${{ inputs.dry_run }}',
+    });
+
+    const validateJob = jobBlock(recoveryText, 'validate_source');
+    expect(validateJob).toContain('refs/heads/maint/1.14');
+    expect(validateJob).toContain('refs/heads/main');
+    expect(validateJob).toContain('exit 1');
+  });
+
+  it('wires maint/1.14 protected maintenance source in release.yml', () => {
+    const workflowText = readWorkflow('release.yml');
+    const preflightJob = jobBlock(workflowText, 'preflight');
+    const releaseGateJob = jobBlock(workflowText, 'release_gate');
+    const publishIndexJob = jobBlock(workflowText, 'publish_update_index');
+
+    expect(preflightJob).toContain('git ls-remote --exit-code --heads origin maint/1.14');
+    expect(preflightJob).not.toContain('+refs/heads/maint/1.14:refs/remotes/origin/maint/1.14 || true');
+    expect(preflightJob).toContain('elif [ "${ls_remote_status}" -eq 2 ]; then');
+    expect(preflightJob).toContain('git update-ref -d refs/remotes/origin/maint/1.14');
+    expect(preflightJob).not.toContain('git update-ref -d refs/remotes/origin/maint/1.14 || true');
+    expect(preflightJob).toContain(
+      'MAINT_REF_PRESENT: ${{ steps.fetch_refs.outputs.maint_ref_present }}'
+    );
+    expect(preflightJob).toContain(
+      'if [ "${MAINT_REF_PRESENT}" = "true" ] && git rev-parse --verify --quiet refs/remotes/origin/maint/1.14^{commit} >/dev/null; then'
+    );
+    expect(preflightJob).toContain('maint_ref_present=false');
+    expect(preflightJob).toContain(
+      'if [ "${EVENT_REF}" = "refs/heads/maint/1.14" ] && [ "${maint_ref_present}" != "true" ]; then'
+    );
+    expect(preflightJob).toContain('refs/heads/maint/1.14');
+    expect(preflightJob).toContain('--maintenance-ref origin/maint/1.14');
+    expect(preflightJob).toContain('--main-ref origin/main --dev-ref origin/dev');
+    expect(releaseGateJob).toContain(
+      "EXPECTED_BRANCH: ${{ needs.preflight.outputs.maintenance == 'true' && 'maint/1.14' || 'main' }}"
+    );
+    expect(publishIndexJob).toContain(
+      "maintenance: ${{ needs.preflight.outputs.maintenance == 'true' }}"
+    );
+  });
 });

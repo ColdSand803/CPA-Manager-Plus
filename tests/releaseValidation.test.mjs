@@ -309,4 +309,199 @@ describe('release topology validation', () => {
       rmSync(repository, { recursive: true, force: true });
     }
   });
+
+  it('accepts canonical stable v1.14.z tags from origin/maint/1.14', () => {
+    const maintSha = 'a'.repeat(40);
+    const tag = 'v1.14.13';
+    const git = (args) => {
+      if (args[0] === 'rev-parse' && args[2] === 'origin/maint/1.14^{commit}') return maintSha;
+      if (args[0] === 'rev-parse' && args[2] === `refs/tags/${tag}^{commit}`) return maintSha;
+      if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && args[2] === maintSha && args[3] === maintSha)
+        return '';
+      throw new Error(`Unexpected git call: ${args.join(' ')}`);
+    };
+
+    expect(
+      validateReleaseTopology({
+        tag,
+        sha: maintSha,
+        maintenanceRef: 'origin/maint/1.14',
+        git,
+      })
+    ).toEqual({
+      tag,
+      candidateSha: maintSha,
+      maintenanceRef: 'origin/maint/1.14',
+      maintenanceSha: maintSha,
+    });
+  });
+
+  it.each(['v1.15.0', 'v1.14.13-rc.1', 'v2.0.0'])(
+    'rejects non-v1.14.z or prerelease tag %s when using maintenance source',
+    (tag) => {
+      expect(() =>
+        validateReleaseTopology({
+          tag,
+          sha: 'a'.repeat(40),
+          maintenanceRef: 'origin/maint/1.14',
+          git: () => {
+            throw new Error('git should not be called');
+          },
+        })
+      ).toThrow('only authorized for canonical stable v1.14.z tags');
+    }
+  );
+
+  it.each(['origin/dev', 'origin/main', 'origin/feat/hotfix', 'refs/heads/dev'])(
+    'rejects unauthorized maintenance source ref %s',
+    (maintenanceRef) => {
+      expect(() =>
+        validateReleaseTopology({
+          tag: 'v1.14.13',
+          sha: 'a'.repeat(40),
+          maintenanceRef,
+          git: () => {
+            throw new Error('git should not be called');
+          },
+        })
+      ).toThrow('Unauthorized maintenance source ref');
+    }
+  );
+
+  it('rejects a v1.14.z candidate that is not an ancestor of origin/maint/1.14', () => {
+    const maintSha = 'a'.repeat(40);
+    const rogueSha = 'b'.repeat(40);
+    const tag = 'v1.14.13';
+    const git = (args) => {
+      if (args[0] === 'rev-parse' && args[2] === 'origin/maint/1.14^{commit}') return maintSha;
+      if (args[0] === 'rev-parse' && args[2] === `refs/tags/${tag}^{commit}`) return rogueSha;
+      if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
+        throw new Error('not an ancestor');
+      }
+      throw new Error(`Unexpected git call: ${args.join(' ')}`);
+    };
+
+    expect(() =>
+      validateReleaseTopology({
+        tag,
+        sha: rogueSha,
+        maintenanceRef: 'origin/maint/1.14',
+        git,
+      })
+    ).toThrow('not an ancestor of origin/maint/1.14');
+  });
+
+  it('validates v1.14.z maintenance ancestry using real Git commands', () => {
+    const repository = mkdtempSync(path.join(tmpdir(), 'cpamp-maint-topology-'));
+    const git = (args) =>
+      execFileSync('git', args, {
+        cwd: repository,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+
+    try {
+      git(['init', '--quiet', '--initial-branch=maint/1.14']);
+      git(['config', 'user.name', 'CI Test']);
+      git(['config', 'user.email', 'ci-test@example.invalid']);
+      git(['config', 'commit.gpgsign', 'false']);
+      writeFileSync(path.join(repository, 'base.txt'), 'base\n');
+      git(['add', 'base.txt']);
+      git(['commit', '--quiet', '-m', 'base']);
+      const maintTip = git(['rev-parse', 'HEAD']);
+      git(['tag', 'v1.14.13', maintTip]);
+
+      expect(
+        validateReleaseTopology({
+          tag: 'v1.14.13',
+          sha: maintTip,
+          maintenanceRef: 'refs/heads/maint/1.14',
+          git,
+        })
+      ).toMatchObject({
+        tag: 'v1.14.13',
+        candidateSha: maintTip,
+        maintenanceSha: maintTip,
+      });
+
+      git(['checkout', '--quiet', '--orphan', 'rogue']);
+      writeFileSync(path.join(repository, 'rogue.txt'), 'rogue\n');
+      git(['add', 'rogue.txt']);
+      git(['commit', '--quiet', '-m', 'rogue']);
+      const rogueSha = git(['rev-parse', 'HEAD']);
+      git(['tag', 'v1.14.14', rogueSha]);
+
+      expect(() =>
+        validateReleaseTopology({
+          tag: 'v1.14.14',
+          sha: rogueSha,
+          maintenanceRef: 'refs/heads/maint/1.14',
+          git,
+        })
+      ).toThrow('not an ancestor of refs/heads/maint/1.14');
+    } finally {
+      rmSync(repository, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces exact maint/1.14 tip for dry-run while allowing tagged historical ancestors', () => {
+    const ancestorSha = 'a'.repeat(40);
+    const tipSha = 'b'.repeat(40);
+    const tag = 'v1.14.13';
+    const git = (args) => {
+      if (args[0] === 'rev-parse' && args[2] === 'origin/maint/1.14^{commit}') return tipSha;
+      if (args[0] === 'rev-parse' && args[2] === `refs/tags/${tag}^{commit}`) return ancestorSha;
+      if (
+        args[0] === 'merge-base' &&
+        args[1] === '--is-ancestor' &&
+        args[2] === ancestorSha &&
+        args[3] === tipSha
+      ) {
+        return '';
+      }
+      throw new Error(`Unexpected git call: ${args.join(' ')}`);
+    };
+
+    // Dry-run (requireTagRef: false) requires exact tip match.
+    expect(
+      validateReleaseTopology({
+        tag,
+        sha: tipSha,
+        maintenanceRef: 'origin/maint/1.14',
+        requireTagRef: false,
+        git,
+      })
+    ).toEqual({
+      tag,
+      candidateSha: tipSha,
+      maintenanceRef: 'origin/maint/1.14',
+      maintenanceSha: tipSha,
+    });
+
+    expect(() =>
+      validateReleaseTopology({
+        tag,
+        sha: ancestorSha,
+        maintenanceRef: 'origin/maint/1.14',
+        requireTagRef: false,
+        git,
+      })
+    ).toThrow(`Candidate ${ancestorSha} is not the current origin/maint/1.14 ${tipSha}`);
+
+    // Tag push (requireTagRef: true) allows legitimate historical ancestor when tag points to it.
+    expect(
+      validateReleaseTopology({
+        tag,
+        sha: ancestorSha,
+        maintenanceRef: 'origin/maint/1.14',
+        requireTagRef: true,
+        git,
+      })
+    ).toEqual({
+      tag,
+      candidateSha: ancestorSha,
+      maintenanceRef: 'origin/maint/1.14',
+      maintenanceSha: tipSha,
+    });
+  });
 });
