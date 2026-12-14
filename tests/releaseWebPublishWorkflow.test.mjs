@@ -85,13 +85,16 @@ describe('web release publish workflow', () => {
 
   it('restricts recovery to a failed tagged push or the exact authorized publish dispatch', () => {
     expect(recovery).toContain('[ "${run_event}" = "workflow_dispatch" ]');
-    expect(recovery).toContain('[ "${run_head_branch}" = "main" ]');
+    expect(recovery).toContain('expected_branch=main');
+    expect(recovery).toContain('expected_branch=maint/1.14');
+    expect(recovery).toContain('[ "${run_head_branch}" = "${expected_branch}" ]');
     expect(recovery).toContain('[ "${run_title}" = "Build and Release · publish · ${RELEASE_TAG}" ]');
     expect(recovery).toContain('[ "${run_head_sha}" != "${release_sha}" ]');
     expect(recovery).toContain('[ "${authorize_job_result}" != "success" ]');
     expect(recovery).toContain('[ "${inspect_job_result}" = "success" ] && [ "${docker_job_result}" = "failure" ]');
     expect(recovery).toContain('Docker registries contain a partial release tag set; automatic recovery is unsafe.');
     expect(recovery).toContain("needs.publish_update_index.result == 'success'");
+    expect(recovery).toContain("maintenance: ${{ needs.prepare_release.outputs.maintenance == 'true' }}");
   });
 
   it.skipIf(spawnSync('jq', ['--version']).error?.code === 'ENOENT' && !process.env.CI)(
