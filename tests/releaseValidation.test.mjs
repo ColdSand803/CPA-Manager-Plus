@@ -311,13 +311,18 @@ describe('release topology validation', () => {
   });
 
   it('accepts canonical stable v1.14.z tags from origin/maint/1.14', () => {
+    const mainSha = '0'.repeat(40);
     const maintSha = 'a'.repeat(40);
     const tag = 'v1.14.13';
     const git = (args) => {
       if (args[0] === 'rev-parse' && args[2] === 'origin/maint/1.14^{commit}') return maintSha;
+      if (args[0] === 'rev-parse' && args[2] === 'origin/main^{commit}') return mainSha;
       if (args[0] === 'rev-parse' && args[2] === `refs/tags/${tag}^{commit}`) return maintSha;
       if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && args[2] === maintSha && args[3] === maintSha)
         return '';
+      if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && args[2] === maintSha && args[3] === mainSha) {
+        throw Object.assign(new Error('not an ancestor'), { status: 1 });
+      }
       throw new Error(`Unexpected git call: ${args.join(' ')}`);
     };
 
@@ -333,6 +338,8 @@ describe('release topology validation', () => {
       candidateSha: maintSha,
       maintenanceRef: 'origin/maint/1.14',
       maintenanceSha: maintSha,
+      mainRef: 'origin/main',
+      mainSha,
     });
   });
 
@@ -369,14 +376,16 @@ describe('release topology validation', () => {
   );
 
   it('rejects a v1.14.z candidate that is not an ancestor of origin/maint/1.14', () => {
+    const mainSha = '0'.repeat(40);
     const maintSha = 'a'.repeat(40);
     const rogueSha = 'b'.repeat(40);
     const tag = 'v1.14.13';
     const git = (args) => {
       if (args[0] === 'rev-parse' && args[2] === 'origin/maint/1.14^{commit}') return maintSha;
+      if (args[0] === 'rev-parse' && args[2] === 'origin/main^{commit}') return mainSha;
       if (args[0] === 'rev-parse' && args[2] === `refs/tags/${tag}^{commit}`) return rogueSha;
       if (args[0] === 'merge-base' && args[1] === '--is-ancestor') {
-        throw new Error('not an ancestor');
+        throw Object.assign(new Error('not an ancestor'), { status: 1 });
       }
       throw new Error(`Unexpected git call: ${args.join(' ')}`);
     };
@@ -401,13 +410,20 @@ describe('release topology validation', () => {
       }).trim();
 
     try {
-      git(['init', '--quiet', '--initial-branch=maint/1.14']);
+      git(['init', '--quiet', '--initial-branch=main']);
       git(['config', 'user.name', 'CI Test']);
       git(['config', 'user.email', 'ci-test@example.invalid']);
       git(['config', 'commit.gpgsign', 'false']);
       writeFileSync(path.join(repository, 'base.txt'), 'base\n');
       git(['add', 'base.txt']);
       git(['commit', '--quiet', '-m', 'base']);
+      const forkSha = git(['rev-parse', 'HEAD']);
+      git(['tag', 'v1.14.12', forkSha]);
+
+      git(['checkout', '--quiet', '-b', 'maint/1.14']);
+      writeFileSync(path.join(repository, 'fix.txt'), 'fix\n');
+      git(['add', 'fix.txt']);
+      git(['commit', '--quiet', '-m', 'v1.14.13']);
       const maintTip = git(['rev-parse', 'HEAD']);
       git(['tag', 'v1.14.13', maintTip]);
 
@@ -415,6 +431,7 @@ describe('release topology validation', () => {
         validateReleaseTopology({
           tag: 'v1.14.13',
           sha: maintTip,
+          mainRef: 'refs/heads/main',
           maintenanceRef: 'refs/heads/maint/1.14',
           git,
         })
@@ -422,7 +439,19 @@ describe('release topology validation', () => {
         tag: 'v1.14.13',
         candidateSha: maintTip,
         maintenanceSha: maintTip,
+        mainRef: 'refs/heads/main',
+        mainSha: forkSha,
       });
+
+      expect(() =>
+        validateReleaseTopology({
+          tag: 'v1.14.12',
+          sha: forkSha,
+          mainRef: 'refs/heads/main',
+          maintenanceRef: 'refs/heads/maint/1.14',
+          git,
+        })
+      ).toThrow('reachable from refs/heads/main');
 
       git(['checkout', '--quiet', '--orphan', 'rogue']);
       writeFileSync(path.join(repository, 'rogue.txt'), 'rogue\n');
@@ -435,6 +464,7 @@ describe('release topology validation', () => {
         validateReleaseTopology({
           tag: 'v1.14.14',
           sha: rogueSha,
+          mainRef: 'refs/heads/main',
           maintenanceRef: 'refs/heads/maint/1.14',
           git,
         })
@@ -445,11 +475,13 @@ describe('release topology validation', () => {
   });
 
   it('enforces exact maint/1.14 tip for dry-run while allowing tagged historical ancestors', () => {
+    const mainSha = '0'.repeat(40);
     const ancestorSha = 'a'.repeat(40);
     const tipSha = 'b'.repeat(40);
     const tag = 'v1.14.13';
     const git = (args) => {
       if (args[0] === 'rev-parse' && args[2] === 'origin/maint/1.14^{commit}') return tipSha;
+      if (args[0] === 'rev-parse' && args[2] === 'origin/main^{commit}') return mainSha;
       if (args[0] === 'rev-parse' && args[2] === `refs/tags/${tag}^{commit}`) return ancestorSha;
       if (
         args[0] === 'merge-base' &&
@@ -458,6 +490,9 @@ describe('release topology validation', () => {
         args[3] === tipSha
       ) {
         return '';
+      }
+      if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && args[3] === mainSha) {
+        throw Object.assign(new Error('not an ancestor'), { status: 1 });
       }
       throw new Error(`Unexpected git call: ${args.join(' ')}`);
     };
@@ -476,6 +511,8 @@ describe('release topology validation', () => {
       candidateSha: tipSha,
       maintenanceRef: 'origin/maint/1.14',
       maintenanceSha: tipSha,
+      mainRef: 'origin/main',
+      mainSha,
     });
 
     expect(() =>
@@ -502,6 +539,191 @@ describe('release topology validation', () => {
       candidateSha: ancestorSha,
       maintenanceRef: 'origin/maint/1.14',
       maintenanceSha: tipSha,
+      mainRef: 'origin/main',
+      mainSha,
     });
+  });
+
+  it('rejects pre-fork and same-SHA fork-point commits under maintenance validation', () => {
+    const sharedSha = 'f'.repeat(40);
+    const advancedMainSha = 'm'.repeat(40);
+    const advancedMaintSha = 'b'.repeat(40);
+    const tag = 'v1.14.12';
+
+    for (const [mainSha, maintSha, requireTagRef] of [
+      [sharedSha, sharedSha, false],
+      [sharedSha, sharedSha, true],
+      [advancedMainSha, advancedMaintSha, true],
+    ]) {
+      const git = (args) => {
+        if (args[0] === 'rev-parse' && args[2] === 'origin/maint/1.14^{commit}') return maintSha;
+        if (args[0] === 'rev-parse' && args[2] === 'origin/main^{commit}') return mainSha;
+        if (args[0] === 'rev-parse' && args[2] === `refs/tags/${tag}^{commit}`) return sharedSha;
+        if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && args[2] === sharedSha) {
+          return '';
+        }
+        throw new Error(`Unexpected git call: ${args.join(' ')}`);
+      };
+
+      expect(() =>
+        validateReleaseTopology({
+          tag,
+          sha: sharedSha,
+          maintenanceRef: 'origin/maint/1.14',
+          requireTagRef,
+          git,
+        })
+      ).toThrow('pre-fork and fork-point releases must target origin/main');
+    }
+  });
+
+  it.each(['', 'origin/dev', 'origin/feat/bypass'])(
+    'rejects unauthorized mainRef %s during maintenance topology validation',
+    (mainRef) => {
+      expect(() =>
+        validateReleaseTopology({
+          tag: 'v1.14.13',
+          sha: 'a'.repeat(40),
+          mainRef,
+          maintenanceRef: 'origin/maint/1.14',
+          git: () => {
+            throw new Error('git should not be called');
+          },
+        })
+      ).toThrow('Unauthorized main ref for maintenance topology check');
+    }
+  );
+
+  it('fails closed if git merge-base --is-ancestor exits with a non-1 error status', () => {
+    const mainSha = '0'.repeat(40);
+    const maintSha = 'a'.repeat(40);
+    const tag = 'v1.14.13';
+    const git = (args) => {
+      if (args[0] === 'rev-parse' && args[2] === 'origin/maint/1.14^{commit}') return maintSha;
+      if (args[0] === 'rev-parse' && args[2] === 'origin/main^{commit}') return mainSha;
+      if (args[0] === 'rev-parse' && args[2] === `refs/tags/${tag}^{commit}`) return maintSha;
+      if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && args[3] === maintSha) {
+        return '';
+      }
+      if (args[0] === 'merge-base' && args[1] === '--is-ancestor' && args[3] === mainSha) {
+        throw Object.assign(new Error('fatal: bad object'), { status: 128 });
+      }
+      throw new Error(`Unexpected git call: ${args.join(' ')}`);
+    };
+
+    expect(() =>
+      validateReleaseTopology({
+        tag,
+        sha: maintSha,
+        maintenanceRef: 'origin/maint/1.14',
+        git,
+      })
+    ).toThrow('fatal: bad object');
+  });
+
+  it('enforces historical fork attribution across diverged main and maint/1.14 in real Git', () => {
+    const repository = mkdtempSync(path.join(tmpdir(), 'cpamp-fork-attribution-'));
+    const git = (args) =>
+      execFileSync('git', args, {
+        cwd: repository,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+
+    try {
+      git(['init', '--quiet', '--initial-branch=main']);
+      git(['config', 'user.name', 'CI Test']);
+      git(['config', 'user.email', 'ci-test@example.invalid']);
+      git(['config', 'commit.gpgsign', 'false']);
+
+      writeFileSync(path.join(repository, 'app.txt'), 'v1.14.11\n');
+      git(['add', 'app.txt']);
+      git(['commit', '--quiet', '-m', 'pre-fork']);
+      const preForkSha = git(['rev-parse', 'HEAD']);
+      git(['tag', 'v1.14.11', preForkSha]);
+
+      writeFileSync(path.join(repository, 'app.txt'), 'v1.14.12\n');
+      git(['add', 'app.txt']);
+      git(['commit', '--quiet', '-m', 'fork-point']);
+      const forkSha = git(['rev-parse', 'HEAD']);
+      git(['tag', 'v1.14.12', forkSha]);
+
+      // At fork creation, main and maint/1.14 point to the exact same SHA:
+      // maint/1.14 validation must fail closed on the shared fork-point commit.
+      git(['branch', 'maint/1.14', forkSha]);
+      expect(() =>
+        validateReleaseTopology({
+          tag: 'v1.14.12',
+          sha: forkSha,
+          mainRef: 'refs/heads/main',
+          maintenanceRef: 'refs/heads/maint/1.14',
+          requireTagRef: false,
+          git,
+        })
+      ).toThrow('pre-fork and fork-point releases must target refs/heads/main');
+
+      // Advance main to v2 while advancing maint/1.14 through two maintenance tags.
+      writeFileSync(path.join(repository, 'app.txt'), 'v2.0.0\n');
+      git(['add', 'app.txt']);
+      git(['commit', '--quiet', '-m', 'main-v2']);
+      const mainV2Sha = git(['rev-parse', 'HEAD']);
+      git(['tag', 'v1.14.99', mainV2Sha]);
+
+      git(['checkout', '--quiet', 'maint/1.14']);
+      writeFileSync(path.join(repository, 'app.txt'), 'v1.14.13\n');
+      git(['add', 'app.txt']);
+      git(['commit', '--quiet', '-m', 'maint-13']);
+      const maint13Sha = git(['rev-parse', 'HEAD']);
+      git(['tag', 'v1.14.13', maint13Sha]);
+
+      writeFileSync(path.join(repository, 'app.txt'), 'v1.14.14\n');
+      git(['add', 'app.txt']);
+      git(['commit', '--quiet', '-m', 'maint-14']);
+      const maint14Sha = git(['rev-parse', 'HEAD']);
+      git(['tag', 'v1.14.14', maint14Sha]);
+
+      // Both post-fork maintenance commits (historical B1 and tip B2) succeed.
+      expect(
+        validateReleaseTopology({
+          tag: 'v1.14.13',
+          sha: maint13Sha,
+          mainRef: 'refs/heads/main',
+          maintenanceRef: 'refs/heads/maint/1.14',
+          requireTagRef: true,
+          git,
+        })
+      ).toMatchObject({ candidateSha: maint13Sha, maintenanceSha: maint14Sha, mainSha: mainV2Sha });
+
+      expect(
+        validateReleaseTopology({
+          tag: 'v1.14.14',
+          sha: maint14Sha,
+          mainRef: 'refs/heads/main',
+          maintenanceRef: 'refs/heads/maint/1.14',
+          requireTagRef: false,
+          git,
+        })
+      ).toMatchObject({ candidateSha: maint14Sha, maintenanceSha: maint14Sha, mainSha: mainV2Sha });
+
+      // Pre-fork, fork-point, and main-only commits are rejected under maint/1.14.
+      for (const [badTag, badSha, expectedMessage] of [
+        ['v1.14.11', preForkSha, 'pre-fork and fork-point releases must target refs/heads/main'],
+        ['v1.14.12', forkSha, 'pre-fork and fork-point releases must target refs/heads/main'],
+        ['v1.14.99', mainV2Sha, 'not an ancestor of refs/heads/maint/1.14'],
+      ]) {
+        expect(() =>
+          validateReleaseTopology({
+            tag: badTag,
+            sha: badSha,
+            mainRef: 'refs/heads/main',
+            maintenanceRef: 'refs/heads/maint/1.14',
+            requireTagRef: true,
+            git,
+          })
+        ).toThrow(expectedMessage);
+      }
+    } finally {
+      rmSync(repository, { recursive: true, force: true });
+    }
   });
 });

@@ -1,8 +1,22 @@
-import { spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { generateReleaseInfo } from '../bin/release/generate-release-info.mjs';
+import {
+  buildExpectedReleaseAssets,
+  expectedReleaseAssetNames,
+} from '../bin/release/verify-published-release.mjs';
 import { parse } from 'yaml';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -419,6 +433,9 @@ describe('GitHub Actions workflow integrity', () => {
     const workflowText = readWorkflow('release.yml');
     const preflightJob = jobBlock(workflowText, 'preflight');
     const releaseGateJob = jobBlock(workflowText, 'release_gate');
+    const inspectJob = jobBlock(workflowText, 'inspect_github_release');
+    const dockerJob = jobBlock(workflowText, 'build_and_push_docker');
+    const publishReleaseJob = jobBlock(workflowText, 'publish_github_release');
     const publishIndexJob = jobBlock(workflowText, 'publish_update_index');
 
     expect(preflightJob).toContain('git ls-remote --exit-code --heads origin maint/1.14');
@@ -429,8 +446,9 @@ describe('GitHub Actions workflow integrity', () => {
     expect(preflightJob).toContain(
       'MAINT_REF_PRESENT: ${{ steps.fetch_refs.outputs.maint_ref_present }}'
     );
+    expect(preflightJob).toContain('if [ "${MAINT_REF_PRESENT}" = "true" ]; then');
     expect(preflightJob).toContain(
-      'if [ "${MAINT_REF_PRESENT}" = "true" ] && git rev-parse --verify --quiet refs/remotes/origin/maint/1.14^{commit} >/dev/null; then'
+      'git rev-parse --verify refs/remotes/origin/maint/1.14^{commit} >/dev/null'
     );
     expect(preflightJob).toContain('maint_ref_present=false');
     expect(preflightJob).toContain(
@@ -442,8 +460,574 @@ describe('GitHub Actions workflow integrity', () => {
     expect(releaseGateJob).toContain(
       "EXPECTED_BRANCH: ${{ needs.preflight.outputs.maintenance == 'true' && 'maint/1.14' || 'main' }}"
     );
+    expect(inspectJob).toContain('EXPECTED_MAINTENANCE: ${{ needs.preflight.outputs.maintenance }}');
+    expect(inspectJob).toContain('--maintenance "${EXPECTED_MAINTENANCE}"');
+    expect(inspectJob).toContain("make_latest: 'false'");
+    expect(dockerJob).toContain("needs.preflight.outputs.maintenance != 'true'");
+    expect(publishReleaseJob).toContain('EXPECTED_MAINTENANCE: ${{ needs.preflight.outputs.maintenance }}');
+    expect(publishReleaseJob).toContain('--maintenance "${EXPECTED_MAINTENANCE}"');
     expect(publishIndexJob).toContain(
       "maintenance: ${{ needs.preflight.outputs.maintenance == 'true' }}"
     );
+  });
+
+  it('enforces explicit historical tag attribution across main and maint/1.14 in release.yml', () => {
+    const workflow = parse(readWorkflow('release.yml'));
+    const resolveStep = workflow.jobs.preflight.steps.find(
+      (step) => step.name === 'Resolve release context'
+    );
+    expect(resolveStep?.run).toBeDefined();
+
+    const repository = mkdtempSync(path.join(tmpdir(), 'cpamp-release-context-'));
+    const git = (args) =>
+      execFileSync('git', args, {
+        cwd: repository,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+
+    try {
+      git(['init', '--quiet', '--initial-branch=main']);
+      git(['config', 'user.name', 'CI Test']);
+      git(['config', 'user.email', 'ci-test@example.invalid']);
+      git(['config', 'commit.gpgsign', 'false']);
+
+      writeFileSync(path.join(repository, 'version.txt'), 'v1.14.11\n');
+      git(['add', 'version.txt']);
+      git(['commit', '--quiet', '-m', 'pre-fork']);
+      const preForkSha = git(['rev-parse', 'HEAD']);
+
+      writeFileSync(path.join(repository, 'version.txt'), 'v1.14.12\n');
+      git(['add', 'version.txt']);
+      git(['commit', '--quiet', '-m', 'fork-point']);
+      const forkSha = git(['rev-parse', 'HEAD']);
+      git(['update-ref', 'refs/remotes/origin/main', forkSha]);
+      git(['update-ref', 'refs/remotes/origin/maint/1.14', forkSha]);
+
+      const runContextStep = (extraEnv) => {
+        const outputFile = path.join(repository, 'github-output.txt');
+        writeFileSync(outputFile, '');
+        const result = spawnSync('bash', ['-c', resolveStep.run], {
+          cwd: repository,
+          env: {
+            ...process.env,
+            GITHUB_OUTPUT: outputFile,
+            INPUT_VERSION: '',
+            INPUT_MODE: '',
+            MAINT_REF_PRESENT: 'true',
+            ...extraEnv,
+          },
+          encoding: 'utf8',
+        });
+        const outputs = Object.fromEntries(
+          readFileSync(outputFile, 'utf8')
+            .trim()
+            .split(/\r?\n/)
+            .filter(Boolean)
+            .map((line) => {
+              const separator = line.indexOf('=');
+              return [line.slice(0, separator), line.slice(separator + 1)];
+            })
+        );
+        return { result, outputs };
+      };
+
+      // Copy repo bin/release into temp repo so Resolve release context can import validate-release.mjs
+      const binReleaseDir = path.join(repository, 'bin', 'release');
+      execFileSync('mkdir', ['-p', binReleaseDir]);
+      for (const file of ['validate-release.mjs', 'generate-release-info.mjs', 'update-contract.mjs']) {
+        writeFileSync(
+          path.join(binReleaseDir, file),
+          readFileSync(path.join(repoRoot, 'bin', 'release', file), 'utf8')
+        );
+      }
+
+      // 1. Same-SHA fork-point (origin/main == origin/maint/1.14 == forkSha): main owns it.
+      const sameShaTag = runContextStep({
+        EVENT_NAME: 'push',
+        EVENT_REF: 'refs/tags/v1.14.12',
+        EVENT_REF_NAME: 'v1.14.12',
+        RELEASE_SHA: forkSha,
+      });
+      expect(sameShaTag.result.status).toBe(0);
+      expect(sameShaTag.outputs.maintenance).toBe('false');
+      expect(sameShaTag.outputs.prerelease).toBe('false');
+
+      // Diverge main (v2) and maint/1.14 (v1.14.13).
+      writeFileSync(path.join(repository, 'version.txt'), 'v2.0.0\n');
+      git(['add', 'version.txt']);
+      git(['commit', '--quiet', '-m', 'main-v2']);
+      const mainV2Sha = git(['rev-parse', 'HEAD']);
+      git(['update-ref', 'refs/remotes/origin/main', mainV2Sha]);
+
+      git(['checkout', '--quiet', '-b', 'maint/1.14', forkSha]);
+      writeFileSync(path.join(repository, 'version.txt'), 'v1.14.13\n');
+      git(['add', 'version.txt']);
+      git(['commit', '--quiet', '-m', 'maint-13']);
+      const maint13Sha = git(['rev-parse', 'HEAD']);
+      git(['update-ref', 'refs/remotes/origin/maint/1.14', maint13Sha]);
+
+      // 2. Strictly post-fork maint/1.14 tag -> maintenance=true.
+      const postForkMaintTag = runContextStep({
+        EVENT_NAME: 'push',
+        EVENT_REF: 'refs/tags/v1.14.13',
+        EVENT_REF_NAME: 'v1.14.13',
+        RELEASE_SHA: maint13Sha,
+      });
+      expect(postForkMaintTag.result.status).toBe(0);
+      expect(postForkMaintTag.outputs.maintenance).toBe('true');
+
+      // 3. Post-fork main tag -> maintenance=false.
+      const postForkMainTag = runContextStep({
+        EVENT_NAME: 'push',
+        EVENT_REF: 'refs/tags/v2.0.0',
+        EVENT_REF_NAME: 'v2.0.0',
+        RELEASE_SHA: mainV2Sha,
+      });
+      expect(postForkMainTag.result.status).toBe(0);
+      expect(postForkMainTag.outputs.maintenance).toBe('false');
+
+      // 4. Pre-fork and fork-point historical tags after main advanced -> fail closed, never maintenance=true.
+      for (const [histTag, histSha] of [
+        ['v1.14.11', preForkSha],
+        ['v1.14.12', forkSha],
+      ]) {
+        const histResult = runContextStep({
+          EVENT_NAME: 'push',
+          EVENT_REF: `refs/tags/${histTag}`,
+          EVENT_REF_NAME: histTag,
+          RELEASE_SHA: histSha,
+        });
+        expect(histResult.result.status).not.toBe(0);
+        expect(histResult.result.stderr).toContain('pre-fork or fork-point commit on origin/main');
+        expect(histResult.outputs.maintenance).toBeUndefined();
+      }
+
+      // 5. workflow_dispatch branch attribution and rejection.
+      const dispatchMaint = runContextStep({
+        EVENT_NAME: 'workflow_dispatch',
+        EVENT_REF: 'refs/heads/maint/1.14',
+        EVENT_REF_NAME: 'maint/1.14',
+        RELEASE_SHA: maint13Sha,
+        INPUT_VERSION: 'v1.14.13',
+        INPUT_MODE: 'dry-run',
+      });
+      expect(dispatchMaint.result.status).toBe(0);
+      expect(dispatchMaint.outputs.maintenance).toBe('true');
+
+      const dispatchMain = runContextStep({
+        EVENT_NAME: 'workflow_dispatch',
+        EVENT_REF: 'refs/heads/main',
+        EVENT_REF_NAME: 'main',
+        RELEASE_SHA: mainV2Sha,
+        INPUT_VERSION: 'v2.0.0',
+        INPUT_MODE: 'dry-run',
+      });
+      expect(dispatchMain.result.status).toBe(0);
+      expect(dispatchMain.outputs.maintenance).toBe('false');
+
+      const dispatchDev = runContextStep({
+        EVENT_NAME: 'workflow_dispatch',
+        EVENT_REF: 'refs/heads/dev',
+        EVENT_REF_NAME: 'dev',
+        RELEASE_SHA: mainV2Sha,
+        INPUT_VERSION: 'v2.0.0',
+        INPUT_MODE: 'dry-run',
+      });
+      expect(dispatchDev.result.status).not.toBe(0);
+      expect(dispatchDev.result.stderr).toContain('must run from main or maint/1.14');
+
+      // 6. Corrupt or missing origin/maint/1.14 tracking ref when MAINT_REF_PRESENT=true fails closed.
+      git(['update-ref', '-d', 'refs/remotes/origin/maint/1.14']);
+      const missingMaintRefResult = runContextStep({
+        EVENT_NAME: 'push',
+        EVENT_REF: 'refs/tags/v1.14.13',
+        EVENT_REF_NAME: 'v1.14.13',
+        RELEASE_SHA: maint13Sha,
+        MAINT_REF_PRESENT: 'true',
+      });
+      expect(missingMaintRefResult.result.status).not.toBe(0);
+      expect(missingMaintRefResult.outputs.maintenance).toBeUndefined();
+    } finally {
+      rmSync(repository, { recursive: true, force: true });
+    }
+  });
+
+  it('supports fail-closed v1.14.z maintenance recovery in release-publish-recovery.yml', () => {
+    const recoveryText = readWorkflow('release-publish-recovery.yml');
+    const recoveryParsed = parse(recoveryText);
+    const prepareJob = jobBlock(recoveryText, 'prepare_release');
+    const dockerJob = jobBlock(recoveryText, 'build_and_push_docker');
+    const publishReleaseJob = jobBlock(recoveryText, 'publish_github_release');
+    const publishIndexJob = jobBlock(recoveryText, 'publish_update_index');
+
+    // Job outputs and index wiring.
+    expect(recoveryParsed.jobs.prepare_release.outputs.maintenance).toBe(
+      '${{ steps.source.outputs.maintenance }}'
+    );
+    expect(recoveryParsed.jobs.publish_update_index.needs).toEqual([
+      'prepare_release',
+      'publish_github_release',
+    ]);
+    expect(recoveryParsed.jobs.publish_update_index.uses).toBe(
+      './.github/workflows/update-index-publish.yml'
+    );
+    expect(recoveryParsed.jobs.publish_update_index.with).toMatchObject({
+      maintenance: '${{ needs.prepare_release.outputs.maintenance == \'true\' }}',
+    });
+
+    // Fail-closed maint/1.14 ls-remote and active source immutability checks across all recovery jobs.
+    for (const jobText of [prepareJob, dockerJob, publishReleaseJob]) {
+      expect(jobText).toContain('git ls-remote --exit-code --heads origin maint/1.14');
+      expect(jobText).not.toContain('+refs/heads/maint/1.14:refs/remotes/origin/maint/1.14 || true');
+      expect(jobText).toContain('git update-ref -d refs/remotes/origin/maint/1.14');
+      expect(jobText).not.toContain('git update-ref -d refs/remotes/origin/maint/1.14 || true');
+      expect(jobText).toContain('${source_ref}^{commit}');
+      expect(jobText).toContain(
+        'if [ "${current_source_sha}" != "${GITHUB_SHA}" ] || [ "${current_source_sha}" != "${DISPATCH_SHA}" ]; then'
+      );
+    }
+
+    // Maintenance vs mainline validation, diffing, and failed-run branch binding.
+    expect(prepareJob).toContain('refs/heads/main');
+    expect(prepareJob).toContain('refs/heads/maint/1.14');
+    expect(prepareJob).toContain('^v1\\.14\\.(0|[1-9][0-9]*)$');
+    expect(prepareJob).toContain('git diff --quiet "${release_sha}" origin/maint/1.14 -- "${release_path}"');
+    expect(prepareJob).toContain('--maintenance-ref origin/maint/1.14');
+    expect(prepareJob).toContain('--main-ref "${release_sha}"');
+    expect(prepareJob).toContain('--dev-ref "${release_dev_sha}"');
+    expect(prepareJob).toContain('expected_branch=main');
+    expect(prepareJob).toContain('expected_branch=maint/1.14');
+    expect(prepareJob).toContain('[ "${run_head_branch}" = "${expected_branch}" ]');
+    expect(prepareJob).toContain('pre-fork or fork-point releases must recover from main');
+    expect(prepareJob).toContain("make_latest: 'false'");
+    expect(prepareJob).toContain('--maintenance "${EXPECTED_MAINTENANCE}"');
+
+    // Docker isolation: no :latest / :slim / :full and no DockerHub overview overwrite in maintenance.
+    expect(dockerJob).toContain('flavor: |\n            latest=false');
+    expect(dockerJob).not.toContain(':slim');
+    expect(dockerJob).not.toContain(':full');
+    expect(dockerJob).toContain("needs.prepare_release.outputs.maintenance != 'true'");
+
+    // Final GitHub Release verification and publish_update_index wiring.
+    expect(publishReleaseJob).toContain('make_latest: "false"');
+    expect(publishReleaseJob).toContain('--maintenance "${EXPECTED_MAINTENANCE}"');
+    expect(publishIndexJob).toContain(
+      "maintenance: ${{ needs.prepare_release.outputs.maintenance == 'true' }}"
+    );
+
+    // Execute the actual authorization guard step against valid and invalid dispatch inputs.
+    const authStep = recoveryParsed.jobs.prepare_release.steps[0];
+    const runAuthStep = (extraEnv) =>
+      spawnSync('bash', ['-c', authStep.run], {
+        env: {
+          ...process.env,
+          CONFIRM_PUBLISH: 'true',
+          FAILED_RUN_ID: '12345',
+          ARTIFACT_ID: '67890',
+          ...extraEnv,
+        },
+        encoding: 'utf8',
+      });
+
+    expect(
+      runAuthStep({ EVENT_REF: 'refs/heads/main', RELEASE_TAG: 'v2.0.0-rc.1' }).status
+    ).toBe(0);
+    expect(
+      runAuthStep({ EVENT_REF: 'refs/heads/maint/1.14', RELEASE_TAG: 'v1.14.13' }).status
+    ).toBe(0);
+
+    for (const [badRef, badTag, expectedStderr] of [
+      ['refs/heads/dev', 'v1.14.13', 'must be dispatched from main or maint/1.14'],
+      ['refs/heads/release/v1.14.13', 'v1.14.13', 'must be dispatched from main or maint/1.14'],
+      ['refs/heads/maint/1.14', 'v1.15.0', 'canonical stable v1.14.z tags'],
+      ['refs/heads/maint/1.14', 'v2.0.0', 'canonical stable v1.14.z tags'],
+      ['refs/heads/maint/1.14', 'v1.14.13-rc.1', 'canonical stable v1.14.z tags'],
+    ]) {
+      const result = runAuthStep({ EVENT_REF: badRef, RELEASE_TAG: badTag });
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain(expectedStderr);
+    }
+  });
+
+  it('wires fail-closed /releases/latest verification across all 7 non-draft maintenance release checks', () => {
+    const releaseWorkflow = parse(readWorkflow('release.yml'));
+    const recoveryWorkflow = parse(readWorkflow('release-publish-recovery.yml'));
+
+    const findStep = (workflow, jobName, stepName) => {
+      const step = workflow.jobs[jobName]?.steps?.find((candidate) => candidate.name === stepName);
+      expect(step, `Missing step ${jobName} -> ${stepName}`).toBeDefined();
+      return step;
+    };
+
+    const nonDraftChecks = [
+      {
+        label: 'release.yml inspect_github_release -> Resolve GitHub Release state',
+        step: findStep(releaseWorkflow, 'inspect_github_release', 'Resolve GitHub Release state'),
+        expectedGuard: '[ "${EXPECTED_MAINTENANCE}" = "true" ] && [ "${verification_mode}" = "artifact" ]',
+      },
+      {
+        label: 'release.yml inspect_github_release -> Verify completed mutable Release upload',
+        step: findStep(
+          releaseWorkflow,
+          'inspect_github_release',
+          'Verify completed mutable Release upload'
+        ),
+        expectedGuard: '[ "${EXPECTED_MAINTENANCE}" = "true" ]',
+      },
+      {
+        label: 'release.yml publish_github_release -> Publish verified draft GitHub Release',
+        step: findStep(
+          releaseWorkflow,
+          'publish_github_release',
+          'Publish verified draft GitHub Release'
+        ),
+        expectedGuard: '[ "${EXPECTED_MAINTENANCE}" = "true" ]',
+        afterSubstring: '--request PATCH',
+      },
+      {
+        label: 'release.yml publish_github_release -> Verify existing published GitHub Release',
+        step: findStep(
+          releaseWorkflow,
+          'publish_github_release',
+          'Verify existing published GitHub Release'
+        ),
+        expectedGuard: '[ "${EXPECTED_MAINTENANCE}" = "true" ]',
+      },
+      {
+        label: 'release-publish-recovery.yml prepare_release -> Resolve existing GitHub Release state',
+        step: findStep(recoveryWorkflow, 'prepare_release', 'Resolve existing GitHub Release state'),
+        expectedGuard: '[ "${EXPECTED_MAINTENANCE}" = "true" ] && [ "${verification_mode}" = "artifact" ]',
+      },
+      {
+        label: 'release-publish-recovery.yml prepare_release -> Verify prepared GitHub Release state',
+        step: findStep(recoveryWorkflow, 'prepare_release', 'Verify prepared GitHub Release state'),
+        expectedGuard: '[ "${EXPECTED_MAINTENANCE}" = "true" ] && [ "${verification_mode}" = "artifact" ]',
+      },
+      {
+        label:
+          'release-publish-recovery.yml publish_github_release -> Verify final GitHub Release and exact asset digests',
+        step: findStep(
+          recoveryWorkflow,
+          'publish_github_release',
+          'Verify final GitHub Release and exact asset digests'
+        ),
+        expectedGuard: '[ "${EXPECTED_MAINTENANCE}" = "true" ]',
+      },
+    ];
+
+    for (const { label, step, expectedGuard, afterSubstring } of nonDraftChecks) {
+      expect(step.env?.GITHUB_TOKEN, `${label} GITHUB_TOKEN`).toBe('${{ secrets.GITHUB_TOKEN }}');
+      expect(step.env?.GITHUB_API_URL, `${label} GITHUB_API_URL`).toBe('${{ github.api_url }}');
+      expect(step.env?.GITHUB_REPOSITORY, `${label} GITHUB_REPOSITORY`).toBe(
+        '${{ github.repository }}'
+      );
+      expect(step.run, `${label} guard`).toContain(expectedGuard);
+      expect(step.run, `${label} /releases/latest`).toContain(
+        '"${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest"'
+      );
+      expect(step.run, `${label} --latest-release-json`).toContain(
+        'verify_args+=(--latest-release-json "${latest_release_json}")'
+      );
+      expect(step.run, `${label} --allow-no-latest-release`).toContain(
+        'verify_args+=(--allow-no-latest-release)'
+      );
+      expect(step.run, `${label} fail closed`).toMatch(/\*\)\s*\n\s*echo "GitHub Latest Release lookup failed with HTTP \$\{latest_code\}\." >&2\s*\n\s*exit 1/);
+      if (afterSubstring) {
+        const patchOffset = step.run.indexOf(afterSubstring);
+        const latestOffset = step.run.indexOf('/releases/latest');
+        expect(patchOffset, `${label} missing ${afterSubstring}`).toBeGreaterThanOrEqual(0);
+        expect(latestOffset, `${label} /releases/latest must run post-PATCH`).toBeGreaterThan(
+          patchOffset
+        );
+      }
+    }
+
+    // Execute the actual "Verify existing published GitHub Release" step against mock curl responses.
+    const verifyExistingStep = nonDraftChecks[3].step;
+    const workDir = mkdtempSync(path.join(tmpdir(), 'cpamp-latest-step-'));
+    try {
+      const binReleaseDir = path.join(workDir, 'bin', 'release');
+      mkdirSync(binReleaseDir, { recursive: true });
+      for (const file of readdirSync(path.join(repoRoot, 'bin', 'release'))) {
+        if (file.endsWith('.mjs')) {
+          writeFileSync(
+            path.join(binReleaseDir, file),
+            readFileSync(path.join(repoRoot, 'bin', 'release', file), 'utf8')
+          );
+        }
+      }
+      const mockBinDir = path.join(workDir, 'mock-bin');
+      const runnerTemp = path.join(workDir, 'runner-temp');
+      const distReleaseDir = path.join(workDir, 'dist', 'release');
+      const nativeDir = path.join(distReleaseDir, 'native');
+      mkdirSync(mockBinDir, { recursive: true });
+      mkdirSync(runnerTemp, { recursive: true });
+      mkdirSync(nativeDir, { recursive: true });
+
+      const createPayload = (tag) => {
+        for (const entry of readdirSync(distReleaseDir)) {
+          rmSync(path.join(distReleaseDir, entry), { recursive: true, force: true });
+        }
+        mkdirSync(nativeDir, { recursive: true });
+        for (const assetName of expectedReleaseAssetNames(tag)) {
+          const targetPath = ['management.html', 'release-info.json'].includes(assetName)
+            ? path.join(distReleaseDir, assetName)
+            : path.join(nativeDir, assetName);
+          if (assetName === 'release-info.json') {
+            const info = generateReleaseInfo(
+              tag,
+              'a'.repeat(40),
+              `<!-- cpamp-update\n${JSON.stringify({
+                summary: { zh: '更新', en: 'Update' },
+                update: {
+                  breaking: false,
+                  migration_required: false,
+                  minimum_direct_upgrade_version: null,
+                  upgrade_guide_url: `https://github.com/seakee/CPA-Manager-Plus/releases/tag/${tag}`,
+                },
+                compatibility: { minimum_cpa_version: null },
+              })}\n-->`
+            );
+            writeFileSync(targetPath, JSON.stringify(info));
+          } else {
+            writeFileSync(targetPath, `${assetName}\n`);
+          }
+        }
+        writeFileSync(path.join(distReleaseDir, 'release-notes.md'), '# Release\n');
+        return buildExpectedReleaseAssets(distReleaseDir, tag).map(({ name, size, digest }) => ({
+          name,
+          size,
+          digest,
+          state: 'uploaded',
+        }));
+      };
+
+      const mockCurlPath = path.join(mockBinDir, 'curl');
+      writeFileSync(
+        mockCurlPath,
+        `#!/usr/bin/env node
+import { appendFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+let outputPath = '';
+for (let i = 0; i < args.length; i += 1) {
+  if (args[i] === '--output') outputPath = args[i + 1];
+}
+const url = args[args.length - 1] || '';
+if (process.env.MOCK_CURL_LOG) appendFileSync(process.env.MOCK_CURL_LOG, url + '\\n');
+if (url.endsWith('/releases/latest')) {
+  const exitCode = Number(process.env.MOCK_LATEST_CURL_EXIT || '0');
+  if (exitCode !== 0) process.exit(exitCode);
+  writeFileSync(outputPath, process.env.MOCK_LATEST_BODY || '');
+  process.stdout.write(process.env.MOCK_LATEST_STATUS || '200');
+} else {
+  writeFileSync(outputPath, process.env.MOCK_RELEASE_BODY || '');
+  process.stdout.write('200');
+}
+`
+      );
+      chmodSync(mockCurlPath, 0o755);
+
+      const maintTag = 'v1.14.13';
+      const maintAssets = createPayload(maintTag);
+      const maintRelease = {
+        id: 11413,
+        tag_name: maintTag,
+        draft: false,
+        prerelease: false,
+        immutable: true,
+        published_at: '2026-08-12T00:00:00Z',
+        body: '# Release\n',
+        assets: maintAssets,
+      };
+
+      const runStep = (extraEnv) => {
+        const curlLog = path.join(workDir, 'curl.log');
+        writeFileSync(curlLog, '');
+        const result = spawnSync('bash', ['-c', verifyExistingStep.run], {
+          cwd: workDir,
+          env: {
+            ...process.env,
+            PATH: `${mockBinDir}:${process.env.PATH}`,
+            RUNNER_TEMP: runnerTemp,
+            GITHUB_TOKEN: 'test-token',
+            GITHUB_API_URL: 'https://api.github.example',
+            GITHUB_REPOSITORY: 'cpamp-hq/cpamp',
+            RELEASE_TAG: maintTag,
+            RELEASE_ID: '11413',
+            EXPECTED_PRERELEASE: 'false',
+            EXPECTED_MAINTENANCE: 'true',
+            MOCK_CURL_LOG: curlLog,
+            MOCK_RELEASE_BODY: JSON.stringify(maintRelease),
+            ...extraEnv,
+          },
+          encoding: 'utf8',
+        });
+        return { result, urls: readFileSync(curlLog, 'utf8').trim().split('\n').filter(Boolean) };
+      };
+
+      // 1. Valid non-matching Latest release (HTTP 200) -> pass
+      const valid200 = runStep({
+        MOCK_LATEST_STATUS: '200',
+        MOCK_LATEST_BODY: JSON.stringify({ id: 20000, tag_name: 'v2.0.0' }),
+      });
+      expect(valid200.result.status, valid200.result.stderr).toBe(0);
+      expect(valid200.result.stdout).toContain('v1.14.13 has 9/9 checked assets');
+      expect(valid200.urls).toContain('https://api.github.example/repos/cpamp-hq/cpamp/releases/latest');
+
+      // 2. Observed HTTP 404 -> passes via --allow-no-latest-release
+      const valid404 = runStep({
+        MOCK_LATEST_STATUS: '404',
+        MOCK_LATEST_BODY: JSON.stringify({ message: 'Not Found' }),
+      });
+      expect(valid404.result.status, valid404.result.stderr).toBe(0);
+      expect(valid404.result.stdout).toContain('v1.14.13 has 9/9 checked assets');
+
+      // 3. Matching maintenance release or malformed error payload on HTTP 200 -> fail closed
+      for (const badBody of [
+        JSON.stringify({ id: 20000, tag_name: maintTag }),
+        JSON.stringify({ id: 11413, tag_name: 'v2.0.0' }),
+        JSON.stringify({ message: 'API rate limit exceeded' }),
+        '{}',
+      ]) {
+        const failed = runStep({ MOCK_LATEST_STATUS: '200', MOCK_LATEST_BODY: badBody });
+        expect(failed.result.status).not.toBe(0);
+      }
+
+      // 4. Non-200/404 HTTP status (403, 500, 502) and curl network failure -> fail closed
+      for (const badStatus of ['403', '500', '502']) {
+        const failed = runStep({
+          MOCK_LATEST_STATUS: badStatus,
+          MOCK_LATEST_BODY: JSON.stringify({ message: 'error' }),
+        });
+        expect(failed.result.status).not.toBe(0);
+        expect(failed.result.stderr).toContain(`HTTP ${badStatus}`);
+      }
+      const networkFail = runStep({ MOCK_LATEST_CURL_EXIT: '7' });
+      expect(networkFail.result.status).not.toBe(0);
+
+      // 5. Mainline release (EXPECTED_MAINTENANCE=false) skips /releases/latest lookup
+      const mainlineTag = 'v2.0.0';
+      const mainlineAssets = createPayload(mainlineTag);
+      const mainlineRelease = {
+        ...maintRelease,
+        id: 20000,
+        tag_name: mainlineTag,
+        assets: mainlineAssets,
+      };
+      const mainlineRun = runStep({
+        RELEASE_TAG: mainlineTag,
+        RELEASE_ID: '20000',
+        EXPECTED_MAINTENANCE: 'false',
+        MOCK_RELEASE_BODY: JSON.stringify(mainlineRelease),
+      });
+      expect(mainlineRun.result.status, mainlineRun.result.stderr).toBe(0);
+      expect(mainlineRun.result.stdout).toContain('v2.0.0 has 9/9 checked assets');
+      expect(mainlineRun.urls).not.toContain(
+        'https://api.github.example/repos/cpamp-hq/cpamp/releases/latest'
+      );
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
   });
 });

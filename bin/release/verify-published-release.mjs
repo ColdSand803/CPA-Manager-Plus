@@ -1,13 +1,19 @@
 import { createHash } from 'node:crypto';
 import { validateInfo } from './update-contract.mjs';
-import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseReleaseTag } from './validate-release.mjs';
+import { parseReleaseTag, v114MaintenanceTagPattern } from './validate-release.mjs';
 
 const fail = (message) => {
   throw new Error(message);
 };
+
+const isPlainObject = (value) =>
+  typeof value === 'object' &&
+  value !== null &&
+  !Array.isArray(value) &&
+  (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
 
 const normalizeBody = (body) =>
   String(body ?? '')
@@ -71,9 +77,56 @@ export const buildExpectedReleaseAssets = (assetsDir, tag) => {
   return assets;
 };
 
-const verifyReleaseIdentity = ({ release, tag, prerelease, body, draft }) => {
+const verifyReleaseIdentity = ({
+  release,
+  tag,
+  prerelease,
+  body,
+  draft,
+  maintenance = false,
+  latestRelease = null,
+  allowNoLatestRelease = false,
+}) => {
   parseReleaseTag(tag);
+  if (maintenance) {
+    if (!v114MaintenanceTagPattern.test(tag)) {
+      fail(`Maintenance verification requires canonical stable v1.14.z tag; received ${tag}`);
+    }
+    if (prerelease) {
+      fail(`Maintenance release ${tag} cannot be a prerelease`);
+    }
+  }
   if (!release || typeof release !== 'object') fail('GitHub Release response must be an object');
+  if (latestRelease !== null && latestRelease !== undefined) {
+    if (!isPlainObject(latestRelease)) {
+      fail('GitHub Latest Release response must be a plain object');
+    }
+    if (typeof latestRelease.tag_name !== 'string' || latestRelease.tag_name.trim() === '') {
+      fail('GitHub Latest Release response must include a non-empty string tag_name');
+    }
+    if (!Number.isInteger(latestRelease.id)) {
+      fail('GitHub Latest Release response must include an integer id');
+    }
+  }
+  if (maintenance) {
+    if (release.make_latest === 'true' || release.make_latest === true) {
+      fail(`Maintenance release ${tag} must not be marked as GitHub Latest`);
+    }
+    if (!draft) {
+      if (latestRelease === null || latestRelease === undefined) {
+        if (!allowNoLatestRelease) {
+          fail(
+            'Published maintenance release verification requires --latest-release-json (or --allow-no-latest-release on observed HTTP 404)'
+          );
+        }
+      } else if (
+        latestRelease.tag_name === tag ||
+        (release.id !== undefined && latestRelease.id === release.id)
+      ) {
+        fail(`Maintenance release ${tag} must not become GitHub Latest`);
+      }
+    }
+  }
   if (release.tag_name !== tag) {
     fail(`Existing GitHub Release tag mismatch: expected ${tag}, received ${release.tag_name}`);
   }
@@ -173,8 +226,20 @@ export const verifyPublishedRelease = ({
   body,
   assets,
   allowMissingAssets = false,
+  maintenance = false,
+  latestRelease = null,
+  allowNoLatestRelease = false,
 }) => {
-  verifyReleaseIdentity({ release, tag, prerelease, body, draft: false });
+  verifyReleaseIdentity({
+    release,
+    tag,
+    prerelease,
+    body,
+    draft: false,
+    maintenance,
+    latestRelease,
+    allowNoLatestRelease,
+  });
   return verifyReleaseAssets({ release, tag, assets, allowMissingAssets });
 };
 
@@ -185,8 +250,20 @@ export const verifyDraftRelease = ({
   body,
   assets,
   allowMissingAssets = false,
+  maintenance = false,
+  latestRelease = null,
+  allowNoLatestRelease = false,
 }) => {
-  verifyReleaseIdentity({ release, tag, prerelease, body, draft: true });
+  verifyReleaseIdentity({
+    release,
+    tag,
+    prerelease,
+    body,
+    draft: true,
+    maintenance,
+    latestRelease,
+    allowNoLatestRelease,
+  });
   return verifyReleaseAssets({
     release,
     tag,
@@ -195,8 +272,25 @@ export const verifyDraftRelease = ({
   });
 };
 
-export const verifyPublishedReleaseMetadata = ({ release, tag, prerelease, body }) => {
-  verifyReleaseIdentity({ release, tag, prerelease, body, draft: false });
+export const verifyPublishedReleaseMetadata = ({
+  release,
+  tag,
+  prerelease,
+  body,
+  maintenance = false,
+  latestRelease = null,
+  allowNoLatestRelease = false,
+}) => {
+  verifyReleaseIdentity({
+    release,
+    tag,
+    prerelease,
+    body,
+    draft: false,
+    maintenance,
+    latestRelease,
+    allowNoLatestRelease,
+  });
   const actualAssets = sortedPublishedAssets(release);
   const expectedNames = expectedReleaseAssetNames(tag);
   if (actualAssets.length !== expectedNames.length) {
@@ -226,13 +320,25 @@ export const verifyPublishedReleaseMetadata = ({ release, tag, prerelease, body 
 
 const parseArguments = (argumentsList) => {
   const options = {};
-  for (let index = 0; index < argumentsList.length; index += 2) {
+  for (let index = 0; index < argumentsList.length; index += 1) {
     const name = argumentsList[index];
-    const value = argumentsList[index + 1];
-    if (!name?.startsWith('--') || value === undefined) fail('Expected --name value arguments');
+    if (!name?.startsWith('--')) fail('Expected --name value arguments');
     const key = name.slice(2);
     if (options[key] !== undefined) fail(`Duplicate argument: ${name}`);
+    if (key === 'maintenance' || key === 'allow-no-latest-release') {
+      const next = argumentsList[index + 1];
+      if (next === undefined || next.startsWith('--')) {
+        options[key] = 'true';
+        continue;
+      }
+      options[key] = next;
+      index += 1;
+      continue;
+    }
+    const value = argumentsList[index + 1];
+    if (value === undefined) fail('Expected --name value arguments');
     options[key] = value;
+    index += 1;
   }
   return options;
 };
@@ -256,7 +362,10 @@ const runCli = () => {
     'assets-dir',
     'body-path',
     'release-json',
+    'latest-release-json',
+    'allow-no-latest-release',
     'prerelease',
+    'maintenance',
     'mode',
     'allow-missing-assets',
     'result-path',
@@ -268,16 +377,33 @@ const runCli = () => {
   const bodyPath = requiredOption(options, 'body-path');
   const releaseJsonPath = requiredOption(options, 'release-json');
   const prerelease = booleanOption(options, 'prerelease');
+  const maintenance = booleanOption(options, 'maintenance', false);
+  const allowNoLatestRelease = booleanOption(options, 'allow-no-latest-release', false);
   const mode = options.mode || 'artifact';
   if (mode !== 'artifact' && mode !== 'draft' && mode !== 'metadata') {
     fail('--mode must be artifact, draft, or metadata');
   }
 
   const release = JSON.parse(readFileSync(releaseJsonPath, 'utf8'));
+  const hasLatestReleaseJson = options['latest-release-json'] !== undefined;
+  const latestRelease = hasLatestReleaseJson
+    ? JSON.parse(readFileSync(options['latest-release-json'], 'utf8'))
+    : null;
+  if (hasLatestReleaseJson && (latestRelease === null || latestRelease === undefined)) {
+    fail('GitHub Latest Release response must be a plain object');
+  }
   const body = readFileSync(bodyPath, 'utf8');
   const result =
     mode === 'metadata'
-      ? verifyPublishedReleaseMetadata({ release, tag, prerelease, body })
+      ? verifyPublishedReleaseMetadata({
+          release,
+          tag,
+          prerelease,
+          body,
+          maintenance,
+          latestRelease,
+          allowNoLatestRelease,
+        })
       : mode === 'draft'
         ? verifyDraftRelease({
             release,
@@ -286,6 +412,9 @@ const runCli = () => {
             body,
             assets: buildExpectedReleaseAssets(requiredOption(options, 'assets-dir'), tag),
             allowMissingAssets: booleanOption(options, 'allow-missing-assets'),
+            maintenance,
+            latestRelease,
+            allowNoLatestRelease,
           })
         : verifyPublishedRelease({
             release,
@@ -294,6 +423,9 @@ const runCli = () => {
             body,
             assets: buildExpectedReleaseAssets(requiredOption(options, 'assets-dir'), tag),
             allowMissingAssets: booleanOption(options, 'allow-missing-assets'),
+            maintenance,
+            latestRelease,
+            allowNoLatestRelease,
           });
 
   if (options['result-path']) {
@@ -312,7 +444,8 @@ const runCli = () => {
 };
 
 const entryPoint = process.argv[1]
-  ? fileURLToPath(import.meta.url) === path.resolve(process.argv[1])
+  ? fileURLToPath(import.meta.url) ===
+    (existsSync(process.argv[1]) ? realpathSync(process.argv[1]) : path.resolve(process.argv[1]))
   : false;
 if (entryPoint) {
   try {

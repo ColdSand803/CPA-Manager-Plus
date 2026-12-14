@@ -132,10 +132,34 @@ jobs:
             release_tag="${EVENT_REF_NAME}"
             release_mode=tag
             dry_run=false
-            if [ "${MAINT_REF_PRESENT}" = "true" ] && git rev-parse --verify --quiet refs/remotes/origin/maint/1.14^{commit} >/dev/null; then
+            if [ "${MAINT_REF_PRESENT}" = "true" ]; then
+              git rev-parse --verify refs/remotes/origin/maint/1.14^{commit} >/dev/null
               main_sha="$(git rev-parse --verify origin/main^{commit})"
-              if [ "${RELEASE_SHA}" != "${main_sha}" ] && git merge-base --is-ancestor "${RELEASE_SHA}" origin/maint/1.14; then
+              on_maint=false
+              maint_ancestry_status=0
+              git merge-base --is-ancestor "${RELEASE_SHA}" origin/maint/1.14 || maint_ancestry_status=$?
+              if [ "${maint_ancestry_status}" -eq 0 ]; then
+                on_maint=true
+              elif [ "${maint_ancestry_status}" -ne 1 ]; then
+                echo "Failed to check origin/maint/1.14 ancestry for ${RELEASE_SHA} (exit ${maint_ancestry_status})." >&2
+                exit "${maint_ancestry_status}"
+              fi
+
+              on_main=false
+              main_ancestry_status=0
+              git merge-base --is-ancestor "${RELEASE_SHA}" origin/main || main_ancestry_status=$?
+              if [ "${main_ancestry_status}" -eq 0 ]; then
+                on_main=true
+              elif [ "${main_ancestry_status}" -ne 1 ]; then
+                echo "Failed to check origin/main ancestry for ${RELEASE_SHA} (exit ${main_ancestry_status})." >&2
+                exit "${main_ancestry_status}"
+              fi
+
+              if [ "${on_maint}" = "true" ] && [ "${on_main}" = "false" ]; then
                 maintenance=true
+              elif [ "${on_maint}" = "true" ] && [ "${on_main}" = "true" ] && [ "${RELEASE_SHA}" != "${main_sha}" ]; then
+                echo "Tag ${release_tag} (${RELEASE_SHA}) is a pre-fork or fork-point commit on origin/main; historical main tags cannot be attributed to maint/1.14." >&2
+                exit 1
               fi
             fi
           fi
@@ -304,6 +328,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
       DRY_RUN: ${{ needs.preflight.outputs.dry_run }}
+      EXPECTED_MAINTENANCE: ${{ needs.preflight.outputs.maintenance }}
 
     steps:
       - name: Checkout release source
@@ -325,6 +350,8 @@ jobs:
         env:
           EXPECTED_PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -euo pipefail
@@ -420,15 +447,42 @@ jobs:
                 allow_missing=true
               fi
               verification_json="${RUNNER_TEMP}/release-verification.json"
-              node bin/release/verify-published-release.mjs \
-                --tag "${RELEASE_TAG}" \
-                --assets-dir dist/release \
-                --body-path dist/release/release-notes.md \
-                --release-json "${release_json}" \
-                --prerelease "${EXPECTED_PRERELEASE}" \
-                --mode "${verification_mode}" \
-                --allow-missing-assets "${allow_missing}" \
+              verify_args=(
+                --tag "${RELEASE_TAG}"
+                --assets-dir dist/release
+                --body-path dist/release/release-notes.md
+                --release-json "${release_json}"
+                --prerelease "${EXPECTED_PRERELEASE}"
+                --maintenance "${EXPECTED_MAINTENANCE}"
+                --mode "${verification_mode}"
+                --allow-missing-assets "${allow_missing}"
                 --result-path "${verification_json}"
+              )
+              if [ "${EXPECTED_MAINTENANCE}" = "true" ] && [ "${verification_mode}" = "artifact" ]; then
+                latest_release_json="${RUNNER_TEMP}/latest-release.json"
+                latest_code="$(curl \
+                  --silent \
+                  --show-error \
+                  --output "${latest_release_json}" \
+                  --write-out "%{http_code}" \
+                  --header "Accept: application/vnd.github+json" \
+                  --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+                  --header "X-GitHub-Api-Version: 2022-11-28" \
+                  "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+                case "${latest_code}" in
+                  200)
+                    verify_args+=(--latest-release-json "${latest_release_json}")
+                    ;;
+                  404)
+                    verify_args+=(--allow-no-latest-release)
+                    ;;
+                  *)
+                    echo "GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
+                    exit 1
+                    ;;
+                esac
+              fi
+              node bin/release/verify-published-release.mjs "${verify_args[@]}"
               complete="$(node --input-type=module -e '
                 import { readFileSync } from "node:fs";
 
@@ -490,6 +544,7 @@ jobs:
           body_path: dist/release/release-notes.md
           draft: true
           prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}
+          make_latest: 'false'
           overwrite_files: false
           fail_on_unmatched_files: true
         env:
@@ -505,6 +560,7 @@ jobs:
           body_path: dist/release/release-notes.md
           draft: false
           prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}
+          make_latest: 'false'
           overwrite_files: false
           fail_on_unmatched_files: true
         env:
@@ -570,6 +626,7 @@ jobs:
             --body-path dist/release/release-notes.md \
             --release-json "${release_json}" \
             --prerelease "${EXPECTED_PRERELEASE}" \
+            --maintenance "${EXPECTED_MAINTENANCE}" \
             --mode draft \
             --allow-missing-assets false
 
@@ -579,6 +636,8 @@ jobs:
         env:
           EXPECTED_PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_ID: ${{ steps.prepared_release.outputs.release_id }}
         run: |
           set -euo pipefail
@@ -596,13 +655,40 @@ jobs:
             echo "Published GitHub Release lookup after asset upload failed with HTTP ${http_code} for id ${RELEASE_ID}." >&2
             exit 1
           fi
-          node bin/release/verify-published-release.mjs \
-            --tag "${RELEASE_TAG}" \
-            --assets-dir dist/release \
-            --body-path dist/release/release-notes.md \
-            --release-json "${release_json}" \
-            --prerelease "${EXPECTED_PRERELEASE}" \
+          verify_args=(
+            --tag "${RELEASE_TAG}"
+            --assets-dir dist/release
+            --body-path dist/release/release-notes.md
+            --release-json "${release_json}"
+            --prerelease "${EXPECTED_PRERELEASE}"
+            --maintenance "${EXPECTED_MAINTENANCE}"
             --allow-missing-assets false
+          )
+          if [ "${EXPECTED_MAINTENANCE}" = "true" ]; then
+            latest_release_json="${RUNNER_TEMP}/latest-release-uploaded.json"
+            latest_code="$(curl \
+              --silent \
+              --show-error \
+              --output "${latest_release_json}" \
+              --write-out "%{http_code}" \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+            case "${latest_code}" in
+              200)
+                verify_args+=(--latest-release-json "${latest_release_json}")
+                ;;
+              404)
+                verify_args+=(--allow-no-latest-release)
+                ;;
+              *)
+                echo "GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
+                exit 1
+                ;;
+            esac
+          fi
+          node bin/release/verify-published-release.mjs "${verify_args[@]}"
 
   build_and_push_docker:
     name: Build and publish Docker images
@@ -758,7 +844,7 @@ jobs:
           NODE
 
       - name: Update DockerHub overview
-        if: env.DRY_RUN != 'true' && steps.docker_targets.outputs.dockerhub_enabled == 'true'
+        if: env.DRY_RUN != 'true' && needs.preflight.outputs.maintenance != 'true' && steps.docker_targets.outputs.dockerhub_enabled == 'true'
         uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -780,6 +866,7 @@ jobs:
       contents: write
     env:
       RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+      EXPECTED_MAINTENANCE: ${{ needs.preflight.outputs.maintenance }}
 
     steps:
       - name: Checkout release source
@@ -812,6 +899,8 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           EXPECTED_PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
           RELEASE_ID: ${{ needs.inspect_github_release.outputs.release_id }}
         run: |
@@ -837,6 +926,7 @@ jobs:
             --body-path dist/release/release-notes.md \
             --release-json "${release_json}" \
             --prerelease "${EXPECTED_PRERELEASE}" \
+            --maintenance "${EXPECTED_MAINTENANCE}" \
             --mode draft \
             --allow-missing-assets false
 
@@ -864,13 +954,40 @@ jobs:
             exit 1
           fi
 
-          node bin/release/verify-published-release.mjs \
-            --tag "${RELEASE_TAG}" \
-            --assets-dir dist/release \
-            --body-path dist/release/release-notes.md \
-            --release-json "${publish_json}" \
-            --prerelease "${EXPECTED_PRERELEASE}" \
+          verify_args=(
+            --tag "${RELEASE_TAG}"
+            --assets-dir dist/release
+            --body-path dist/release/release-notes.md
+            --release-json "${publish_json}"
+            --prerelease "${EXPECTED_PRERELEASE}"
+            --maintenance "${EXPECTED_MAINTENANCE}"
             --allow-missing-assets false
+          )
+          if [ "${EXPECTED_MAINTENANCE}" = "true" ]; then
+            latest_release_json="${RUNNER_TEMP}/latest-release-published.json"
+            latest_code="$(curl \
+              --silent \
+              --show-error \
+              --output "${latest_release_json}" \
+              --write-out "%{http_code}" \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+            case "${latest_code}" in
+              200)
+                verify_args+=(--latest-release-json "${latest_release_json}")
+                ;;
+              404)
+                verify_args+=(--allow-no-latest-release)
+                ;;
+              *)
+                echo "GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
+                exit 1
+                ;;
+            esac
+          fi
+          node bin/release/verify-published-release.mjs "${verify_args[@]}"
 
           echo "Verified draft GitHub Release published after all assets were uploaded." >> "${GITHUB_STEP_SUMMARY}"
 
@@ -879,6 +996,8 @@ jobs:
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           EXPECTED_PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
           RELEASE_ID: ${{ needs.inspect_github_release.outputs.release_id }}
         run: |
@@ -897,13 +1016,40 @@ jobs:
             echo "Published GitHub Release lookup failed with HTTP ${http_code} for id ${RELEASE_ID}." >&2
             exit 1
           fi
-          node bin/release/verify-published-release.mjs \
-            --tag "${RELEASE_TAG}" \
-            --assets-dir dist/release \
-            --body-path dist/release/release-notes.md \
-            --release-json "${release_json}" \
-            --prerelease "${EXPECTED_PRERELEASE}" \
+          verify_args=(
+            --tag "${RELEASE_TAG}"
+            --assets-dir dist/release
+            --body-path dist/release/release-notes.md
+            --release-json "${release_json}"
+            --prerelease "${EXPECTED_PRERELEASE}"
+            --maintenance "${EXPECTED_MAINTENANCE}"
             --allow-missing-assets false
+          )
+          if [ "${EXPECTED_MAINTENANCE}" = "true" ]; then
+            latest_release_json="${RUNNER_TEMP}/latest-release-existing.json"
+            latest_code="$(curl \
+              --silent \
+              --show-error \
+              --output "${latest_release_json}" \
+              --write-out "%{http_code}" \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/latest")"
+            case "${latest_code}" in
+              200)
+                verify_args+=(--latest-release-json "${latest_release_json}")
+                ;;
+              404)
+                verify_args+=(--allow-no-latest-release)
+                ;;
+              *)
+                echo "GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
+                exit 1
+                ;;
+            esac
+          fi
+          node bin/release/verify-published-release.mjs "${verify_args[@]}"
 
   publish_update_index:
     needs: [preflight, publish_github_release]
