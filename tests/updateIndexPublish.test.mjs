@@ -240,7 +240,7 @@ describe('update index publication', () => {
   });
   it('never reads embedded v2 beta assets or promotes them into v1 aliases', async () => {
     const s = scenario({ foreignReleases: [{
-      tag_name: 'v2.0.0-beta.2', draft: false, immutable: true,
+      tag_name: 'v2.0.0-beta.2', draft: false, prerelease: true, immutable: true,
       assets: [{ name: 'release-info.json' }, { name: 'embedded-release-pairing.json' }],
     }] });
     expect((await s.run()).channels.beta.version).toBe('v1.14.0');
@@ -255,7 +255,7 @@ describe('update index publication', () => {
     expect(destinations).toContain('ghcr.io/seakee/cpa-manager-plus:1');
   });
   it.each([
-    { foreignReleases: [{ tag_name: 'v2.0.0', draft: false }] },
+    { foreignReleases: [{ tag_name: 'v2.0.0', draft: false, prerelease: false }] },
     { existing: true, sharedCatalog: { 'v2.0.0': {} } },
     { existing: true, withdrawn: ['v2.0.0'] },
     { existing: true, sharedFiles: { 'stable-version.txt': 'v2.0.0\n' } },
@@ -264,10 +264,27 @@ describe('update index publication', () => {
     await expect(s.run()).rejects.toThrow('explicit maintenance publication required');
     expect(s.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
   });
+  it('allows legacy publication when only prerelease v2.0.0 or malformed guard checks fail closed', async () => {
+    const pre = scenario({
+      foreignReleases: [{ tag_name: 'v2.0.0', draft: false, prerelease: true }],
+    });
+    expect((await pre.run()).channels.stable.version).toBe('v1.14.0');
+    for (const [badOptions, expectedMessage] of [
+      [{ foreignReleases: [{ tag_name: 'v2.0.0', draft: false }] }, 'boolean prerelease field'],
+      [{ existing: true, sharedFiles: { 'release-catalog.json': '[]' } }, 'release-catalog.json must be a plain object'],
+      [{ existing: true, sharedFiles: { 'release-catalog.json': 'null' } }, 'release-catalog.json must be a plain object'],
+      [{ existing: true, sharedFiles: { 'withdrawn.json': '{}' } }, 'withdrawn.json must be an array'],
+      [{ existing: true, sharedFiles: { 'withdrawn.json': '[123]' } }, 'withdrawn.json entries must be non-empty strings'],
+    ]) {
+      const bad = scenario(badOptions);
+      await expect(bad.run()).rejects.toThrow(expectedMessage);
+      expect(bad.calls.some((c) => c.docker || (c.method && c.method !== 'GET'))).toBe(false);
+    }
+  });
   it('allows explicit maintenance without mutating global or v2 pointers', async () => {
     const s = scenario({
       existing: true, maintenance: true, tags: ['v1.14.12', 'v1.14.13'],
-      foreignReleases: [{ tag_name: 'v2.0.0', draft: false }],
+      foreignReleases: [{ tag_name: 'v2.0.0', draft: false, prerelease: false }],
       sharedFiles: { 'stable-version.txt': 'v2.0.0\n', 'update-index-v2.json': 'preserve\n' },
     });
     expect((await s.run()).channels.stable.version).toBe('v1.14.13');

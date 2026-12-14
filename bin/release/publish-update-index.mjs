@@ -3,6 +3,12 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { expectedReleaseAssetNames } from './verify-published-release.mjs';
 import {
+  evaluateV2GaFence,
+  parseStableVersionText,
+  validateReleaseCatalog,
+  validateWithdrawnList,
+} from './v2-ga-fence.mjs';
+import {
   validateInfo,
   resolveChannels,
   compareVersions,
@@ -164,31 +170,46 @@ export async function publishUpdateIndex({
       throw new Error('Invalid stable-version.txt entry');
     hasStableVersion = Boolean(stableEntry);
   }
-  const read = async (path, fallback) => {
-    if (!ref) return fallback;
+  const readOptionalJson = async (path) => {
+    if (!ref) return { present: false, value: null };
     const file = await api('/contents/' + path + '?ref=' + ref.object.sha, 'GET', undefined, true);
-    return file ? JSON.parse(Buffer.from(file.content, 'base64').toString()) : fallback;
+    if (!file) return { present: false, value: null };
+    if (file.type !== undefined && file.type !== 'file')
+      throw new Error('Invalid update-channel file type: ' + path);
+    return {
+      present: true,
+      value: JSON.parse(Buffer.from(file.content, 'base64').toString()),
+    };
   };
   // Read the global projection from the same pinned tree, not a moving ref.
   // Even if release/catalog evidence is missing, a v2 pointer fences v1 writes.
-  let globalStable = '';
+  let rawStableVersion = null;
   if (hasStableVersion) {
     const projection = await api('/contents/stable-version.txt?ref=' + ref.object.sha);
-    globalStable = Buffer.from(projection.content, 'base64').toString().trimEnd();
-    if (!/^v[12]\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(globalStable))
-      throw new Error('Invalid pinned stable-version.txt');
+    if (projection.type !== undefined && projection.type !== 'file')
+      throw new Error('Invalid stable-version.txt file type');
+    rawStableVersion = Buffer.from(projection.content, 'base64').toString();
+    parseStableVersionText(rawStableVersion);
   }
-  const old = await read('update-index.json', null);
+  const oldFile = await readOptionalJson('update-index.json');
+  const old = oldFile.present ? oldFile.value : null;
   if (
-    old &&
-    (old.schema_version !== 1 ||
+    oldFile.present &&
+    (!old ||
+      typeof old !== 'object' ||
+      Array.isArray(old) ||
+      old.schema_version !== 1 ||
       !Number.isSafeInteger(old.revision) ||
       old.revision < 1 ||
       old.revision >= Number.MAX_SAFE_INTEGER)
   )
     throw new Error('Invalid existing update index');
-  const catalog = await read('release-catalog.json', {});
-  const withdrawn = await read('withdrawn.json', []);
+  const catalogFile = await readOptionalJson('release-catalog.json');
+  const fenceCatalog = catalogFile.present ? validateReleaseCatalog(catalogFile.value) : null;
+  const catalog = fenceCatalog ?? {};
+  const withdrawnFile = await readOptionalJson('withdrawn.json');
+  const fenceWithdrawn = withdrawnFile.present ? validateWithdrawnList(withdrawnFile.value) : null;
+  const withdrawn = fenceWithdrawn ? [...fenceWithdrawn] : [];
   const withdraw = env.WITHDRAW_RELEASE || '',
     restore = env.RESTORE_RELEASE || '';
   if (withdraw && restore) throw new Error('Choose withdraw or restore');
@@ -204,19 +225,20 @@ export async function publishUpdateIndex({
   const releases = [];
   for (let page = 1; ; page++) {
     const batch = await api('/releases?per_page=100&page=' + page);
+    if (!Array.isArray(batch)) throw new Error('GitHub Releases response must be an array');
     releases.push(...batch);
     if (batch.length < 100) break;
   }
   // A published v2 stable (including one later withdrawn) must never allow
   // the legacy writer to reclaim the global recommendation. Preserve the
   // fence using the existing verified catalog if the Release is removed.
-  const isV2StableTag = (tag) => /^v2\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(tag);
-  const v2StableSeen =
-    isV2StableTag(globalStable) ||
-    releases.some((r) => r.draft === false && isV2StableTag(r.tag_name)) ||
-    Object.keys(catalog).some(isV2StableTag) ||
-    withdrawn.some(isV2StableTag);
-  if (v2StableSeen && !maintenance)
+  const gaFence = evaluateV2GaFence({
+    releases,
+    stableVersion: rawStableVersion,
+    releaseCatalog: fenceCatalog,
+    withdrawn: fenceWithdrawn,
+  });
+  if (gaFence.gaDetected && !maintenance)
     throw new Error('v2 stable detected: explicit maintenance publication required');
   if (maintenance && !ref)
     throw new Error('Maintenance publication requires an existing update-channel');

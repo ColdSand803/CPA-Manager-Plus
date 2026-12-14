@@ -430,6 +430,140 @@ jobs:
 
           check_no_v2_stable() {
             local fence_context="$1"
+            local update_channel_args=()
+            local update_channel_ref_json="${RUNNER_TEMP}/v2-fence-update-channel-ref-${fence_context}.json"
+            local ref_code
+            ref_code="$(curl \
+              --silent \
+              --show-error \
+              --output "${update_channel_ref_json}" \
+              --write-out "%{http_code}" \
+              --header "Accept: application/vnd.github+json" \
+              --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/update-channel")"
+
+            local update_channel_sha=""
+            case "${ref_code}" in
+              200)
+                update_channel_sha="$(node --input-type=module - "${update_channel_ref_json}" <<'NODE'
+          import { readFileSync } from 'node:fs';
+
+          const payload = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          let entry = null;
+          if (Array.isArray(payload)) {
+            const matches = payload.filter((item) => item && item.ref === 'refs/heads/update-channel');
+            if (matches.length > 1) {
+              throw new Error('Duplicate refs/heads/update-channel entries in GitHub git ref response');
+            }
+            entry = matches[0] ?? null;
+          } else if (payload && typeof payload === 'object') {
+            if (payload.ref !== 'refs/heads/update-channel') {
+              throw new Error(`Unexpected update-channel ref response: ${String(payload.ref ?? '')}`);
+            }
+            entry = payload;
+          } else {
+            throw new Error('Invalid update-channel git ref response');
+          }
+          if (entry !== null) {
+            const sha = entry.object?.sha;
+            if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) {
+              throw new Error('Invalid update-channel commit SHA in git ref response');
+            }
+            process.stdout.write(sha);
+          }
+          NODE
+          )"
+                ;;
+              404)
+                update_channel_sha=""
+                ;;
+              *)
+                echo "GitHub update-channel ref lookup failed with HTTP ${ref_code} during ${fence_context} check." >&2
+                exit 1
+                ;;
+            esac
+
+            fetch_update_channel_file() {
+              local file_name="$1"
+              local present_flag="$2"
+              local absent_flag="$3"
+              if [ -z "${update_channel_sha}" ]; then
+                update_channel_args+=("${absent_flag}")
+                return 0
+              fi
+              local safe_name="${file_name//[^[:alnum:]._-]/_}"
+              local api_json="${RUNNER_TEMP}/v2-fence-${fence_context}-${safe_name}.api.json"
+              local decoded_file="${RUNNER_TEMP}/v2-fence-${fence_context}-${safe_name}"
+              local file_code
+              file_code="$(curl \
+                --silent \
+                --show-error \
+                --output "${api_json}" \
+                --write-out "%{http_code}" \
+                --header "Accept: application/vnd.github+json" \
+                --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+                --header "X-GitHub-Api-Version: 2022-11-28" \
+                "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/contents/${file_name}?ref=${update_channel_sha}")"
+              case "${file_code}" in
+                200)
+                  local blob_sha=""
+                  blob_sha="$(node --input-type=module - "${api_json}" "${decoded_file}" "${file_name}" <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+
+          const [apiPath, outPath, expectedName] = process.argv.slice(2);
+          const payload = JSON.parse(readFileSync(apiPath, 'utf8'));
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+            throw new Error(`GitHub Contents lookup for ${expectedName} did not return a file object`);
+          }
+          if (payload.type !== 'file') {
+            throw new Error(`GitHub Contents lookup for ${expectedName} returned unexpected type: ${String(payload.type ?? '')}`);
+          }
+          if (payload.encoding === 'base64' && typeof payload.content === 'string' && (payload.content.length > 0 || payload.size === 0)) {
+            const compact = payload.content.replace(/\s+/g, '');
+            if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact) || compact.length % 4 !== 0) {
+              throw new Error(`GitHub Contents lookup for ${expectedName} returned invalid base64 content`);
+            }
+            writeFileSync(outPath, Buffer.from(compact, 'base64'));
+          } else if (Number.isSafeInteger(payload.size) && payload.size > 0 && typeof payload.sha === 'string' && /^[0-9a-f]{40}$/.test(payload.sha)) {
+            process.stdout.write(payload.sha);
+          } else {
+            throw new Error(`GitHub Contents lookup for ${expectedName} is missing valid content`);
+          }
+          NODE
+          )"
+                  if [ -n "${blob_sha}" ]; then
+                    local blob_code
+                    blob_code="$(curl \
+                      --silent \
+                      --show-error \
+                      --output "${decoded_file}" \
+                      --write-out "%{http_code}" \
+                      --header "Accept: application/vnd.github.raw+json" \
+                      --header "Authorization: Bearer ${GITHUB_TOKEN}" \
+                      --header "X-GitHub-Api-Version: 2022-11-28" \
+                      "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/blobs/${blob_sha}")"
+                    if [ "${blob_code}" != "200" ]; then
+                      echo "GitHub blob lookup for ${file_name} (${blob_sha}) failed with HTTP ${blob_code} during ${fence_context} check." >&2
+                      exit 1
+                    fi
+                  fi
+                  update_channel_args+=("${present_flag}" "${decoded_file}")
+                  ;;
+                404)
+                  update_channel_args+=("${absent_flag}")
+                  ;;
+                *)
+                  echo "GitHub Contents lookup for ${file_name} failed with HTTP ${file_code} during ${fence_context} check." >&2
+                  exit 1
+                  ;;
+              esac
+            }
+
+            fetch_update_channel_file "stable-version.txt" "--stable-version-file" "--stable-version-absent"
+            fetch_update_channel_file "release-catalog.json" "--release-catalog-json" "--release-catalog-absent"
+            fetch_update_channel_file "withdrawn.json" "--withdrawn-json" "--withdrawn-absent"
+
             local page=1
             local page_count=0
             while [ "${page}" -le 20 ]; do
@@ -451,6 +585,7 @@ jobs:
               node bin/release/verify-published-release.mjs \
                 --mode check-no-v2-stable \
                 --releases-json "${release_page_json}" \
+                "${update_channel_args[@]}" \
                 --context "${fence_context}"
               page_count="$(jq 'if type == "array" then length else error("expected array") end' "${release_page_json}")"
               if [ "${page_count}" -lt 100 ]; then
@@ -771,12 +906,18 @@ jobs:
                       echo "Frozen pre-run GitHub Latest metadata is missing or invalid." >&2
                       exit 1
                     fi
+                    verify_args+=(
+                      --expected-latest-state "${PRE_LATEST_STATE}"
+                      --expected-latest-tag "${PRE_LATEST_TAG}"
+                      --expected-latest-id "${PRE_LATEST_ID}"
+                    )
                     ;;
                   absent)
                     if [ -n "${PRE_LATEST_TAG:-}" ] || [ -n "${PRE_LATEST_ID:-}" ]; then
                       echo "Frozen pre-run GitHub Latest state is absent, but tag or id is non-empty." >&2
                       exit 1
                     fi
+                    verify_args+=(--expected-latest-state "${PRE_LATEST_STATE}")
                     ;;
                   *)
                     echo "Missing or invalid frozen pre-run GitHub Latest state: ${PRE_LATEST_STATE:-<empty>}." >&2
@@ -796,19 +937,8 @@ jobs:
                 case "${latest_code}" in
                   200)
                     verify_args+=(--latest-release-json "${latest_release_json}")
-                    if [ "${PRE_LATEST_STATE}" = "present" ]; then
-                      verify_args+=(
-                        --expected-latest-tag "${PRE_LATEST_TAG}"
-                        --expected-latest-id "${PRE_LATEST_ID}"
-                      )
-                    fi
                     ;;
                   404)
-                    if [ "${PRE_LATEST_STATE}" = "present" ]; then
-                      echo "GitHub Latest Release disappeared during maintenance release: expected ${PRE_LATEST_TAG} (id ${PRE_LATEST_ID}), received HTTP 404." >&2
-                      exit 1
-                    fi
-                    verify_args+=(--allow-no-latest-release)
                     ;;
                   *)
                     echo "GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
@@ -945,12 +1075,18 @@ jobs:
                   echo "Frozen pre-run GitHub Latest metadata is missing or invalid." >&2
                   exit 1
                 fi
+                verify_args+=(
+                  --expected-latest-state "${PRE_LATEST_STATE}"
+                  --expected-latest-tag "${PRE_LATEST_TAG}"
+                  --expected-latest-id "${PRE_LATEST_ID}"
+                )
                 ;;
               absent)
                 if [ -n "${PRE_LATEST_TAG:-}" ] || [ -n "${PRE_LATEST_ID:-}" ]; then
                   echo "Frozen pre-run GitHub Latest state is absent, but tag or id is non-empty." >&2
                   exit 1
                 fi
+                verify_args+=(--expected-latest-state "${PRE_LATEST_STATE}")
                 ;;
               *)
                 echo "Missing or invalid frozen pre-run GitHub Latest state: ${PRE_LATEST_STATE:-<empty>}." >&2
@@ -970,19 +1106,8 @@ jobs:
             case "${latest_code}" in
               200)
                 verify_args+=(--latest-release-json "${latest_release_json}")
-                if [ "${PRE_LATEST_STATE}" = "present" ]; then
-                  verify_args+=(
-                    --expected-latest-tag "${PRE_LATEST_TAG}"
-                    --expected-latest-id "${PRE_LATEST_ID}"
-                  )
-                fi
                 ;;
               404)
-                if [ "${PRE_LATEST_STATE}" = "present" ]; then
-                  echo "GitHub Latest Release disappeared during maintenance release: expected ${PRE_LATEST_TAG} (id ${PRE_LATEST_ID}), received HTTP 404." >&2
-                  exit 1
-                fi
-                verify_args+=(--allow-no-latest-release)
                 ;;
               *)
                 echo "GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2
@@ -1884,12 +2009,18 @@ jobs:
                   echo "Frozen pre-run GitHub Latest metadata is missing or invalid." >&2
                   exit 1
                 fi
+                verify_args+=(
+                  --expected-latest-state "${PRE_LATEST_STATE}"
+                  --expected-latest-tag "${PRE_LATEST_TAG}"
+                  --expected-latest-id "${PRE_LATEST_ID}"
+                )
                 ;;
               absent)
                 if [ -n "${PRE_LATEST_TAG:-}" ] || [ -n "${PRE_LATEST_ID:-}" ]; then
                   echo "Frozen pre-run GitHub Latest state is absent, but tag or id is non-empty." >&2
                   exit 1
                 fi
+                verify_args+=(--expected-latest-state "${PRE_LATEST_STATE}")
                 ;;
               *)
                 echo "Missing or invalid frozen pre-run GitHub Latest state: ${PRE_LATEST_STATE:-<empty>}." >&2
@@ -1909,19 +2040,8 @@ jobs:
             case "${latest_code}" in
               200)
                 verify_args+=(--latest-release-json "${latest_release_json}")
-                if [ "${PRE_LATEST_STATE}" = "present" ]; then
-                  verify_args+=(
-                    --expected-latest-tag "${PRE_LATEST_TAG}"
-                    --expected-latest-id "${PRE_LATEST_ID}"
-                  )
-                fi
                 ;;
               404)
-                if [ "${PRE_LATEST_STATE}" = "present" ]; then
-                  echo "GitHub Latest Release disappeared during maintenance release: expected ${PRE_LATEST_TAG} (id ${PRE_LATEST_ID}), received HTTP 404." >&2
-                  exit 1
-                fi
-                verify_args+=(--allow-no-latest-release)
                 ;;
               *)
                 echo "GitHub Latest Release lookup failed with HTTP ${latest_code}." >&2

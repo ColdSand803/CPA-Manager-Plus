@@ -7,7 +7,9 @@ import { generateReleaseInfo } from '../bin/release/generate-release-info.mjs';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   assertNoPublishedV2StableRelease,
+  assertNoV2GaEvidence,
   buildExpectedReleaseAssets,
+  evaluateV2GaFence,
   expectedReleaseAssetNames,
   findPublishedV2StableRelease,
   isV2StableTag,
@@ -340,6 +342,9 @@ describe('published release verification', () => {
         assets,
         maintenance: true,
         latestRelease: v2Latest,
+        expectedLatestState: 'present',
+        expectedLatestTag: v2Latest.tag_name,
+        expectedLatestId: v2Latest.id,
       })
     ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
 
@@ -362,6 +367,9 @@ describe('published release verification', () => {
         body: '# Release\n',
         maintenance: true,
         latestRelease: v2Latest,
+        expectedLatestState: 'present',
+        expectedLatestTag: v2Latest.tag_name,
+        expectedLatestId: v2Latest.id,
       })
     ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
 
@@ -384,6 +392,9 @@ describe('published release verification', () => {
         body: '# Release\n',
         maintenance: true,
         latestRelease: { id: 11413, tag_name: maintTag },
+        expectedLatestState: 'present',
+        expectedLatestTag: v2Latest.tag_name,
+        expectedLatestId: v2Latest.id,
       })
     ).toThrow('must not become GitHub Latest');
 
@@ -427,6 +438,12 @@ describe('published release verification', () => {
         releaseJsonPath,
         '--latest-release-json',
         latestJsonPath,
+        '--expected-latest-state',
+        'present',
+        '--expected-latest-tag',
+        v2Latest.tag_name,
+        '--expected-latest-id',
+        String(v2Latest.id),
         '--prerelease',
         'false',
         '--maintenance',
@@ -436,7 +453,6 @@ describe('published release verification', () => {
       { encoding: 'utf8' }
     );
     expect(cliOutput).toContain('v1.14.13 has 9/9 checked assets');
-
     writeFileSync(releaseJsonPath, JSON.stringify({ ...maintPublished, make_latest: 'true' }));
     expect(() =>
       execFileSync(
@@ -475,7 +491,7 @@ describe('published release verification', () => {
     });
     const v2Latest = { id: 20000, tag_name: 'v2.0.0' };
 
-    for (const omittedLatest of [null, undefined]) {
+    for (const omittedLatest of [null, undefined, v2Latest]) {
       expect(() =>
         verifyPublishedRelease({
           release: maintPublished,
@@ -487,7 +503,7 @@ describe('published release verification', () => {
           latestRelease: omittedLatest,
         })
       ).toThrow(
-        'Published maintenance release verification requires --latest-release-json (or --allow-no-latest-release on observed HTTP 404)'
+        'Published maintenance release verification requires --expected-latest-state (present or absent)'
       );
 
       expect(() =>
@@ -500,9 +516,11 @@ describe('published release verification', () => {
           latestRelease: omittedLatest,
         })
       ).toThrow(
-        'Published maintenance release verification requires --latest-release-json (or --allow-no-latest-release on observed HTTP 404)'
+        'Published maintenance release verification requires --expected-latest-state (present or absent)'
       );
+    }
 
+    for (const omittedLatest of [null, undefined]) {
       expect(
         verifyPublishedRelease({
           release: maintPublished,
@@ -554,6 +572,9 @@ describe('published release verification', () => {
         assets,
         maintenance: true,
         latestRelease: v2Latest,
+        expectedLatestState: 'present',
+        expectedLatestTag: v2Latest.tag_name,
+        expectedLatestId: v2Latest.id,
       })
     ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
 
@@ -570,6 +591,9 @@ describe('published release verification', () => {
           assets,
           maintenance: true,
           latestRelease: matchingLatest,
+          expectedLatestState: 'present',
+          expectedLatestTag: v2Latest.tag_name,
+          expectedLatestId: v2Latest.id,
         })
       ).toThrow('must not become GitHub Latest');
 
@@ -582,6 +606,9 @@ describe('published release verification', () => {
             body: '# Release\n',
             maintenance: true,
             latestRelease: matchingLatest,
+            expectedLatestState: 'present',
+            expectedLatestTag: v2Latest.tag_name,
+            expectedLatestId: v2Latest.id,
           }),
         label
       ).toThrow('must not become GitHub Latest');
@@ -623,6 +650,9 @@ describe('published release verification', () => {
           body: '# Release\n',
           maintenance: true,
           latestRelease: badLatest,
+          expectedLatestState: 'present',
+          expectedLatestTag: v2Latest.tag_name,
+          expectedLatestId: v2Latest.id,
         })
       ).toThrow('GitHub Latest Release response must');
 
@@ -1217,10 +1247,13 @@ describe('published release verification', () => {
         'check-no-v2-stable',
         '--releases-json',
         releasesJsonPath,
+        '--stable-version-absent',
+        '--release-catalog-absent',
+        '--withdrawn-absent',
         '--context',
         'main-recovery',
       ])
-    ).toContain('No published v2 stable release found');
+    ).toContain('No v2 GA evidence found');
 
     writeFileSync(releasesJsonPath, JSON.stringify(postGaReleases));
     expect(() =>
@@ -1229,6 +1262,9 @@ describe('published release verification', () => {
         'check-no-v2-stable',
         '--releases-json',
         releasesJsonPath,
+        '--stable-version-absent',
+        '--release-catalog-absent',
+        '--withdrawn-absent',
         '--context',
         'main-recovery',
       ])
@@ -1239,8 +1275,488 @@ describe('published release verification', () => {
         'check-no-v2-stable',
         '--releases-json',
         releasesJsonPath,
+        '--stable-version-absent',
+        '--release-catalog-absent',
+        '--withdrawn-absent',
         '--context',
         'missing-latest',
+      ])
+    ).toThrow();
+  });
+
+  it('enforces explicit expectedLatestState (present | absent) and fails closed on absent -> present (P2-01)', () => {
+    const maintTag = 'v1.14.13';
+    const fixtureDir = makeReleaseFixture(maintTag);
+    const assets = buildExpectedReleaseAssets(fixtureDir, maintTag);
+    const maintPublished = makePublishedRelease({
+      assets,
+      overrides: { id: 11413, tag_name: maintTag, prerelease: false },
+    });
+
+    for (const omittedLatest of [null, undefined]) {
+      expect(
+        verifyPublishedRelease({
+          release: maintPublished,
+          tag: maintTag,
+          prerelease: false,
+          body: '# Release\n',
+          assets,
+          maintenance: true,
+          latestRelease: omittedLatest,
+          expectedLatestState: 'absent',
+        })
+      ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
+
+      expect(
+        verifyPublishedReleaseMetadata({
+          release: maintPublished,
+          tag: maintTag,
+          prerelease: false,
+          body: '# Release\n',
+          maintenance: true,
+          latestRelease: omittedLatest,
+          expectedLatestState: 'absent',
+        })
+      ).toMatchObject({ complete: true, expectedAssets: 9, publishedAssets: 9 });
+    }
+
+    // Absent -> present (including another non-maintenance release!) must fail closed.
+    for (const unexpectedLatest of [
+      { id: 200, tag_name: 'v2.0.0' },
+      { id: 90, tag_name: 'v1.14.12' },
+      { id: 11413, tag_name: maintTag },
+    ]) {
+      expect(() =>
+        verifyPublishedRelease({
+          release: maintPublished,
+          tag: maintTag,
+          prerelease: false,
+          body: '# Release\n',
+          assets,
+          maintenance: true,
+          latestRelease: unexpectedLatest,
+          expectedLatestState: 'absent',
+        })
+      ).toThrow('GitHub Latest release transitioned from absent to present');
+
+      expect(() =>
+        verifyPublishedReleaseMetadata({
+          release: maintPublished,
+          tag: maintTag,
+          prerelease: false,
+          body: '# Release\n',
+          maintenance: true,
+          latestRelease: unexpectedLatest,
+          expectedLatestState: 'absent',
+        })
+      ).toThrow('GitHub Latest release transitioned from absent to present');
+
+      expect(() =>
+        verifyPublishedRelease({
+          release: maintPublished,
+          tag: maintTag,
+          prerelease: false,
+          body: '# Release\n',
+          assets,
+          maintenance: true,
+          latestRelease: unexpectedLatest,
+          allowNoLatestRelease: true,
+        })
+      ).toThrow('GitHub Latest release transitioned from absent to present');
+    }
+
+    // Option validation for expectedLatestState.
+    for (const [badOptions, expectedMessage] of [
+      [{ expectedLatestState: '' }, '--expected-latest-state must be present or absent'],
+      [{ expectedLatestState: 'unknown' }, '--expected-latest-state must be present or absent'],
+      [
+        { expectedLatestState: 'present' },
+        '--expected-latest-state present requires --expected-latest-tag and --expected-latest-id',
+      ],
+      [
+        {
+          expectedLatestState: 'present',
+          expectedLatestTag: 'v2.0.0',
+          expectedLatestId: 100,
+          allowNoLatestRelease: true,
+        },
+        'cannot be combined with --allow-no-latest-release',
+      ],
+      [
+        {
+          expectedLatestState: 'absent',
+          expectedLatestTag: 'v2.0.0',
+          expectedLatestId: 100,
+        },
+        '--expected-latest-state absent cannot be combined with --expected-latest-tag or --expected-latest-id',
+      ],
+    ]) {
+      expect(() =>
+        verifyPublishedRelease({
+          release: maintPublished,
+          tag: maintTag,
+          prerelease: false,
+          body: '# Release\n',
+          assets,
+          maintenance: true,
+          latestRelease: null,
+          ...badOptions,
+        })
+      ).toThrow(expectedMessage);
+    }
+
+    // CLI verification for --expected-latest-state absent & absent -> present rejection.
+    const cliTempDir = mkdtempSync(path.join(tmpdir(), 'cpamp-expected-state-cli-'));
+    temporaryDirectories.push(cliTempDir);
+    const bodyPath = path.join(cliTempDir, 'body.md');
+    const releaseJsonPath = path.join(cliTempDir, 'release.json');
+    const latestJsonPath = path.join(cliTempDir, 'latest.json');
+    writeFileSync(bodyPath, '# Release\n');
+    writeFileSync(releaseJsonPath, JSON.stringify(maintPublished));
+
+    const runCli = (args) =>
+      execFileSync(
+        'node',
+        [path.join(repoRoot, 'bin/release/verify-published-release.mjs'), ...args],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
+      );
+
+    expect(
+      runCli([
+        '--tag',
+        maintTag,
+        '--assets-dir',
+        fixtureDir,
+        '--body-path',
+        bodyPath,
+        '--release-json',
+        releaseJsonPath,
+        '--expected-latest-state',
+        'absent',
+        '--prerelease',
+        'false',
+        '--maintenance',
+        'true',
+        '--allow-missing-assets',
+        'false',
+      ])
+    ).toContain('v1.14.13 has 9/9 checked assets');
+
+    writeFileSync(latestJsonPath, JSON.stringify({ id: 200, tag_name: 'v2.0.0' }));
+    expect(() =>
+      runCli([
+        '--mode',
+        'metadata',
+        '--tag',
+        maintTag,
+        '--body-path',
+        bodyPath,
+        '--release-json',
+        releaseJsonPath,
+        '--latest-release-json',
+        latestJsonPath,
+        '--expected-latest-state',
+        'absent',
+        '--prerelease',
+        'false',
+        '--maintenance',
+        'true',
+      ])
+    ).toThrow('GitHub Latest release transitioned from absent to present');
+
+    // Omitting --expected-latest-state fails closed even when --latest-release-json is supplied.
+    expect(() =>
+      runCli([
+        '--mode',
+        'metadata',
+        '--tag',
+        maintTag,
+        '--body-path',
+        bodyPath,
+        '--release-json',
+        releaseJsonPath,
+        '--latest-release-json',
+        latestJsonPath,
+        '--prerelease',
+        'false',
+        '--maintenance',
+        'true',
+      ])
+    ).toThrow('Published maintenance release verification requires --expected-latest-state');
+
+    for (const badStateArgs of [
+      ['--expected-latest-state', ''],
+      ['--expected-latest-state', 'other'],
+      ['--expected-latest-state', 'present'],
+      [
+        '--expected-latest-state',
+        'absent',
+        '--expected-latest-tag',
+        'v2.0.0',
+        '--expected-latest-id',
+        '200',
+      ],
+    ]) {
+      expect(() =>
+        runCli([
+          '--mode',
+          'metadata',
+          '--tag',
+          maintTag,
+          '--body-path',
+          bodyPath,
+          '--release-json',
+          releaseJsonPath,
+          '--prerelease',
+          'false',
+          '--maintenance',
+          'true',
+          ...badStateArgs,
+        ])
+      ).toThrow();
+    }
+  });
+
+  it('evaluates the unified 4-source GA fence and fails closed on omitted or malformed inputs (P1-01)', () => {
+    const preGaReleases = [
+      { id: 1, tag_name: 'v1.14.12', draft: false, prerelease: false },
+      { id: 2, tag_name: 'v2.0.0-beta.5', draft: false, prerelease: true },
+      { id: 3, tag_name: 'v2.0.0', draft: true, prerelease: false },
+    ];
+
+    // Clean pre-GA state with prerelease / draft v2 entries passes across all 4 sources.
+    expect(
+      evaluateV2GaFence({
+        releases: preGaReleases,
+        stableVersion: 'v1.14.12\n',
+        releaseCatalog: {
+          'v1.14.12': { info: { release: { version: 'v1.14.12' } } },
+          'v2.0.0-beta.5': { info: { release: { version: 'v2.0.0-beta.5' } } },
+        },
+        withdrawn: ['v1.14.11', 'v2.0.0-beta.4'],
+      })
+    ).toEqual({
+      gaDetected: false,
+      evidences: [],
+      inspectedReleases: 3,
+    });
+
+    // Each of the 4 durable GA evidences independently blocks both contexts.
+    const cases = [
+      {
+        label: 'published v2.0.0 release',
+        input: {
+          releases: [...preGaReleases, { id: 200, tag_name: 'v2.0.0', draft: false, prerelease: false }],
+          stableVersion: null,
+          releaseCatalog: null,
+          withdrawn: null,
+        },
+        source: 'github-release',
+      },
+      {
+        label: 'update-channel stable-version.txt=v2.0.0',
+        input: {
+          releases: preGaReleases,
+          stableVersion: 'v2.0.0\n',
+          releaseCatalog: null,
+          withdrawn: null,
+        },
+        source: 'update-channel:stable-version.txt',
+      },
+      {
+        label: 'update-channel release-catalog.json v2.0.0',
+        input: {
+          releases: preGaReleases,
+          stableVersion: null,
+          releaseCatalog: { 'v2.0.0': {} },
+          withdrawn: null,
+        },
+        source: 'update-channel:release-catalog.json',
+      },
+      {
+        label: 'update-channel withdrawn.json v2.0.0',
+        input: {
+          releases: preGaReleases,
+          stableVersion: null,
+          releaseCatalog: null,
+          withdrawn: ['v2.0.0'],
+        },
+        source: 'update-channel:withdrawn.json',
+      },
+    ];
+    for (const testCase of cases) {
+      const evaluation = evaluateV2GaFence(testCase.input);
+      expect(evaluation.gaDetected, testCase.label).toBe(true);
+      expect(evaluation.evidences, testCase.label).toEqual([
+        { source: testCase.source, tag: 'v2.0.0' },
+      ]);
+      for (const context of ['main-recovery', 'missing-latest']) {
+        expect(() => assertNoV2GaEvidence({ ...testCase.input, context }), testCase.label).toThrow();
+      }
+    }
+
+    // Omitted (undefined) or malformed inputs fail closed.
+    for (const badInput of [
+      { releases: preGaReleases, stableVersion: undefined, releaseCatalog: null, withdrawn: null },
+      { releases: preGaReleases, stableVersion: null, releaseCatalog: undefined, withdrawn: null },
+      { releases: preGaReleases, stableVersion: null, releaseCatalog: null, withdrawn: undefined },
+      { releases: preGaReleases, stableVersion: 'invalid\n', releaseCatalog: null, withdrawn: null },
+      { releases: preGaReleases, stableVersion: '', releaseCatalog: null, withdrawn: null },
+      { releases: preGaReleases, stableVersion: 'v2.0.0-beta.1\n', releaseCatalog: null, withdrawn: null },
+      { releases: preGaReleases, stableVersion: null, releaseCatalog: [], withdrawn: null },
+      { releases: preGaReleases, stableVersion: null, releaseCatalog: { 'v2.0.0': 'bad' }, withdrawn: null },
+      { releases: preGaReleases, stableVersion: null, releaseCatalog: null, withdrawn: {} },
+      { releases: preGaReleases, stableVersion: null, releaseCatalog: null, withdrawn: [123] },
+      { releases: preGaReleases, stableVersion: null, releaseCatalog: null, withdrawn: [''] },
+    ]) {
+      expect(() => evaluateV2GaFence(badInput)).toThrow();
+    }
+
+    // CLI --mode check-no-v2-stable: all 4 sources, missing-flag rejection, JSON null rejection.
+    const cliTempDir = mkdtempSync(path.join(tmpdir(), 'cpamp-4source-cli-'));
+    temporaryDirectories.push(cliTempDir);
+    const releasesPath = path.join(cliTempDir, 'releases.json');
+    const stablePath = path.join(cliTempDir, 'stable-version.txt');
+    const catalogPath = path.join(cliTempDir, 'release-catalog.json');
+    const withdrawnPath = path.join(cliTempDir, 'withdrawn.json');
+    writeFileSync(releasesPath, JSON.stringify(preGaReleases));
+    writeFileSync(stablePath, 'v1.14.12\n');
+    writeFileSync(catalogPath, JSON.stringify({ 'v2.0.0-beta.5': {} }));
+    writeFileSync(withdrawnPath, JSON.stringify(['v2.0.0-beta.4']));
+
+    const runCli = (args) =>
+      execFileSync(
+        'node',
+        [path.join(repoRoot, 'bin/release/verify-published-release.mjs'), ...args],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
+      );
+
+    expect(
+      runCli([
+        '--mode',
+        'check-no-v2-stable',
+        '--releases-json',
+        releasesPath,
+        '--stable-version-file',
+        stablePath,
+        '--release-catalog-json',
+        catalogPath,
+        '--withdrawn-json',
+        withdrawnPath,
+      ])
+    ).toContain('No v2 GA evidence found');
+
+    // Omitting any of the 3 channel inputs without -absent, or combining -file and -absent, fails closed.
+    for (const badCliArgs of [
+      ['--releases-json', releasesPath, '--release-catalog-absent', '--withdrawn-absent'],
+      ['--releases-json', releasesPath, '--stable-version-absent', '--withdrawn-absent'],
+      ['--releases-json', releasesPath, '--stable-version-absent', '--release-catalog-absent'],
+      [
+        '--releases-json',
+        releasesPath,
+        '--stable-version-file',
+        stablePath,
+        '--stable-version-absent',
+        '--release-catalog-absent',
+        '--withdrawn-absent',
+      ],
+      [
+        '--releases-json',
+        releasesPath,
+        '--stable-version-absent',
+        'false',
+        '--release-catalog-absent',
+        '--withdrawn-absent',
+      ],
+    ]) {
+      expect(() => runCli(['--mode', 'check-no-v2-stable', ...badCliArgs])).toThrow();
+    }
+
+    // Literal JSON null or malformed files fail closed in CLI.
+    writeFileSync(catalogPath, 'null');
+    expect(() =>
+      runCli([
+        '--mode',
+        'check-no-v2-stable',
+        '--releases-json',
+        releasesPath,
+        '--stable-version-absent',
+        '--release-catalog-json',
+        catalogPath,
+        '--withdrawn-absent',
+      ])
+    ).toThrow();
+    writeFileSync(catalogPath, '{invalid');
+    expect(() =>
+      runCli([
+        '--mode',
+        'check-no-v2-stable',
+        '--releases-json',
+        releasesPath,
+        '--stable-version-absent',
+        '--release-catalog-json',
+        catalogPath,
+        '--withdrawn-absent',
+      ])
+    ).toThrow();
+    writeFileSync(catalogPath, JSON.stringify({ 'v2.0.0': {} }));
+    expect(() =>
+      runCli([
+        '--mode',
+        'check-no-v2-stable',
+        '--releases-json',
+        releasesPath,
+        '--stable-version-absent',
+        '--release-catalog-json',
+        catalogPath,
+        '--withdrawn-absent',
+      ])
+    ).toThrow();
+
+    writeFileSync(withdrawnPath, 'null');
+    expect(() =>
+      runCli([
+        '--mode',
+        'check-no-v2-stable',
+        '--releases-json',
+        releasesPath,
+        '--stable-version-absent',
+        '--release-catalog-absent',
+        '--withdrawn-json',
+        withdrawnPath,
+      ])
+    ).toThrow();
+    writeFileSync(withdrawnPath, JSON.stringify(['v2.0.0']));
+    expect(() =>
+      runCli([
+        '--mode',
+        'check-no-v2-stable',
+        '--releases-json',
+        releasesPath,
+        '--stable-version-absent',
+        '--release-catalog-absent',
+        '--withdrawn-json',
+        withdrawnPath,
+      ])
+    ).toThrow();
+
+    writeFileSync(stablePath, 'v2.0.0\n');
+    expect(() =>
+      runCli([
+        '--mode',
+        'check-no-v2-stable',
+        '--releases-json',
+        releasesPath,
+        '--stable-version-file',
+        stablePath,
+        '--release-catalog-absent',
+        '--withdrawn-absent',
       ])
     ).toThrow();
   });

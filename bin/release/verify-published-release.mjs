@@ -4,6 +4,15 @@ import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFil
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseReleaseTag, v114MaintenanceTagPattern } from './validate-release.mjs';
+import {
+  assertNoV2GaEvidence,
+  evaluateV2GaFence,
+  findPublishedV2StableRelease,
+  isV2StableTag,
+  v2StableTagPattern,
+  validateReleaseCatalog,
+  validateWithdrawnList,
+} from './v2-ga-fence.mjs';
 
 const fail = (message) => {
   throw new Error(message);
@@ -20,61 +29,26 @@ const normalizeBody = (body) =>
     .replace(/\r\n?/g, '\n')
     .trimEnd();
 const sha256DigestPattern = /^sha256:[0-9a-f]{64}$/i;
-export const v2StableTagPattern = /^v2\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
-
-export const isV2StableTag = (tag) =>
-  typeof tag === 'string' && v2StableTagPattern.test(tag);
-
-export const findPublishedV2StableRelease = (releases) => {
-  if (!Array.isArray(releases)) {
-    fail('GitHub Releases response must be an array');
-  }
-  for (const release of releases) {
-    if (!isPlainObject(release)) {
-      fail('GitHub Releases response entries must be plain objects');
-    }
-    if (typeof release.draft !== 'boolean') {
-      fail('GitHub Releases response entry must include a boolean draft field');
-    }
-    if (typeof release.prerelease !== 'boolean') {
-      fail('GitHub Releases response entry must include a boolean prerelease field');
-    }
-    if (release.draft) {
-      if (
-        release.tag_name !== null &&
-        release.tag_name !== undefined &&
-        typeof release.tag_name !== 'string'
-      ) {
-        fail('GitHub Releases response entry must include a string tag_name');
-      }
-      continue;
-    }
-    if (typeof release.tag_name !== 'string' || release.tag_name.trim() === '') {
-      fail('Published GitHub Release entry must include a non-empty string tag_name');
-    }
-    if (!release.prerelease && isV2StableTag(release.tag_name)) {
-      return release;
-    }
-  }
-  return null;
+export {
+  assertNoV2GaEvidence,
+  evaluateV2GaFence,
+  findPublishedV2StableRelease,
+  isV2StableTag,
+  v2StableTagPattern,
 };
 
 export const assertNoPublishedV2StableRelease = (releases, { context = 'main-recovery' } = {}) => {
-  if (context !== 'main-recovery' && context !== 'missing-latest') {
-    fail('--context must be main-recovery or missing-latest');
-  }
-  const publishedV2Stable = findPublishedV2StableRelease(releases);
-  if (publishedV2Stable) {
-    if (context === 'missing-latest') {
-      fail(
-        `GitHub /releases/latest returned 404 while published v2 stable release ${publishedV2Stable.tag_name} exists; refusing to treat Latest as absent.`
-      );
-    }
-    fail(
-      `Post-GA v1 recovery on refs/heads/main is blocked once a v2 stable release is published; use refs/heads/maint/1.14 for v1.14.z maintenance recovery. (Observed published v2 stable release: ${publishedV2Stable.tag_name})`
-    );
-  }
-  return { publishedV2StableFound: false, inspectedReleases: releases.length };
+  const result = assertNoV2GaEvidence({
+    releases,
+    stableVersion: null,
+    releaseCatalog: null,
+    withdrawn: null,
+    context,
+  });
+  return {
+    publishedV2StableFound: false,
+    inspectedReleases: result.inspectedReleases,
+  };
 };
 
 export const validateLatestReleasePayload = (latestRelease) => {
@@ -95,35 +69,65 @@ export const validateLatestReleasePayload = (latestRelease) => {
 };
 
 const validateExpectedLatestOptions = ({
+  expectedLatestState = null,
   expectedLatestTag = null,
   expectedLatestId = null,
   allowNoLatestRelease = false,
 }) => {
+  const hasState = expectedLatestState !== null && expectedLatestState !== undefined;
+  if (hasState && expectedLatestState !== 'present' && expectedLatestState !== 'absent') {
+    fail('--expected-latest-state must be present or absent');
+  }
   const hasExpectedTag = expectedLatestTag !== null && expectedLatestTag !== undefined;
   const hasExpectedId = expectedLatestId !== null && expectedLatestId !== undefined;
   if (hasExpectedTag !== hasExpectedId) {
     fail('--expected-latest-tag and --expected-latest-id must be provided together');
   }
-  if (!hasExpectedTag) return null;
-  if (typeof expectedLatestTag !== 'string' || expectedLatestTag.trim() === '') {
-    fail('--expected-latest-tag must be a non-empty string');
+  let expectedLatest = null;
+  if (hasExpectedTag) {
+    if (typeof expectedLatestTag !== 'string' || expectedLatestTag.trim() === '') {
+      fail('--expected-latest-tag must be a non-empty string');
+    }
+    if (/[\r\n]/.test(expectedLatestTag)) {
+      fail('--expected-latest-tag must not contain newlines');
+    }
+    if (
+      typeof expectedLatestId !== 'number' ||
+      !Number.isSafeInteger(expectedLatestId) ||
+      expectedLatestId <= 0
+    ) {
+      fail('--expected-latest-id must be a positive integer');
+    }
+    if (allowNoLatestRelease) {
+      fail(
+        '--expected-latest-tag and --expected-latest-id cannot be combined with --allow-no-latest-release'
+      );
+    }
+    expectedLatest = { tag: expectedLatestTag, id: expectedLatestId };
   }
-  if (/[\r\n]/.test(expectedLatestTag)) {
-    fail('--expected-latest-tag must not contain newlines');
+  if (expectedLatestState === 'present') {
+    if (allowNoLatestRelease) {
+      fail('--expected-latest-state present cannot be combined with --allow-no-latest-release');
+    }
+    if (!expectedLatest) {
+      fail(
+        '--expected-latest-state present requires --expected-latest-tag and --expected-latest-id'
+      );
+    }
   }
-  if (
-    typeof expectedLatestId !== 'number' ||
-    !Number.isSafeInteger(expectedLatestId) ||
-    expectedLatestId <= 0
-  ) {
-    fail('--expected-latest-id must be a positive integer');
-  }
-  if (allowNoLatestRelease) {
+  if (expectedLatestState === 'absent' && expectedLatest) {
     fail(
-      '--expected-latest-tag and --expected-latest-id cannot be combined with --allow-no-latest-release'
+      '--expected-latest-state absent cannot be combined with --expected-latest-tag or --expected-latest-id'
     );
   }
-  return { tag: expectedLatestTag, id: expectedLatestId };
+  const state = hasState
+    ? expectedLatestState
+    : expectedLatest
+      ? 'present'
+      : allowNoLatestRelease
+        ? 'absent'
+        : null;
+  return { state, expectedLatest };
 };
 
 export const expectedReleaseAssetNames = (tag) => {
@@ -191,11 +195,13 @@ const verifyReleaseIdentity = ({
   maintenance = false,
   latestRelease = null,
   allowNoLatestRelease = false,
+  expectedLatestState = null,
   expectedLatestTag = null,
   expectedLatestId = null,
 }) => {
   parseReleaseTag(tag);
-  const expectedLatest = validateExpectedLatestOptions({
+  const { state: resolvedLatestState, expectedLatest } = validateExpectedLatestOptions({
+    expectedLatestState,
     expectedLatestTag,
     expectedLatestId,
     allowNoLatestRelease,
@@ -217,7 +223,12 @@ const verifyReleaseIdentity = ({
       fail(`Maintenance release ${tag} must not be marked as GitHub Latest`);
     }
     if (!draft) {
-      if (expectedLatest) {
+      if (!resolvedLatestState) {
+        fail(
+          'Published maintenance release verification requires --expected-latest-state (present or absent)'
+        );
+      }
+      if (resolvedLatestState === 'present') {
         if (
           expectedLatest.tag === tag ||
           (release.id !== undefined && expectedLatest.id === release.id)
@@ -229,14 +240,6 @@ const verifyReleaseIdentity = ({
             `GitHub Latest Release disappeared during maintenance release ${tag}: expected ${expectedLatest.tag} (id ${expectedLatest.id})`
           );
         }
-      }
-      if (latestRelease === null || latestRelease === undefined) {
-        if (!allowNoLatestRelease) {
-          fail(
-            'Published maintenance release verification requires --latest-release-json (or --allow-no-latest-release on observed HTTP 404)'
-          );
-        }
-      } else {
         if (
           latestRelease.tag_name === tag ||
           (release.id !== undefined && latestRelease.id === release.id)
@@ -244,11 +247,17 @@ const verifyReleaseIdentity = ({
           fail(`Maintenance release ${tag} must not become GitHub Latest`);
         }
         if (
-          expectedLatest &&
-          (latestRelease.tag_name !== expectedLatest.tag || latestRelease.id !== expectedLatest.id)
+          latestRelease.tag_name !== expectedLatest.tag ||
+          latestRelease.id !== expectedLatest.id
         ) {
           fail(
             `GitHub Latest Release drifted during maintenance release ${tag}: expected ${expectedLatest.tag} (id ${expectedLatest.id}), observed ${latestRelease.tag_name} (id ${latestRelease.id})`
+          );
+        }
+      } else if (resolvedLatestState === 'absent') {
+        if (latestRelease !== null && latestRelease !== undefined) {
+          fail(
+            `GitHub Latest release transitioned from absent to present (${latestRelease.tag_name}, id ${latestRelease.id}); maintenance release must preserve pre-run absent state`
           );
         }
       }
@@ -356,6 +365,7 @@ export const verifyPublishedRelease = ({
   maintenance = false,
   latestRelease = null,
   allowNoLatestRelease = false,
+  expectedLatestState = null,
   expectedLatestTag = null,
   expectedLatestId = null,
 }) => {
@@ -368,6 +378,7 @@ export const verifyPublishedRelease = ({
     maintenance,
     latestRelease,
     allowNoLatestRelease,
+    expectedLatestState,
     expectedLatestTag,
     expectedLatestId,
   });
@@ -384,6 +395,7 @@ export const verifyDraftRelease = ({
   maintenance = false,
   latestRelease = null,
   allowNoLatestRelease = false,
+  expectedLatestState = null,
   expectedLatestTag = null,
   expectedLatestId = null,
 }) => {
@@ -396,6 +408,7 @@ export const verifyDraftRelease = ({
     maintenance,
     latestRelease,
     allowNoLatestRelease,
+    expectedLatestState,
     expectedLatestTag,
     expectedLatestId,
   });
@@ -415,6 +428,7 @@ export const verifyPublishedReleaseMetadata = ({
   maintenance = false,
   latestRelease = null,
   allowNoLatestRelease = false,
+  expectedLatestState = null,
   expectedLatestTag = null,
   expectedLatestId = null,
 }) => {
@@ -427,6 +441,7 @@ export const verifyPublishedReleaseMetadata = ({
     maintenance,
     latestRelease,
     allowNoLatestRelease,
+    expectedLatestState,
     expectedLatestTag,
     expectedLatestId,
   });
@@ -464,7 +479,13 @@ const parseArguments = (argumentsList) => {
     if (!name?.startsWith('--')) fail('Expected --name value arguments');
     const key = name.slice(2);
     if (options[key] !== undefined) fail(`Duplicate argument: ${name}`);
-    if (key === 'maintenance' || key === 'allow-no-latest-release') {
+    if (
+      key === 'maintenance' ||
+      key === 'allow-no-latest-release' ||
+      key === 'stable-version-absent' ||
+      key === 'release-catalog-absent' ||
+      key === 'withdrawn-absent'
+    ) {
       const next = argumentsList[index + 1];
       if (next === undefined || next.startsWith('--')) {
         options[key] = 'true';
@@ -514,9 +535,16 @@ const runCli = () => {
     'release-json',
     'latest-release-json',
     'allow-no-latest-release',
+    'expected-latest-state',
     'expected-latest-tag',
     'expected-latest-id',
     'releases-json',
+    'stable-version-file',
+    'stable-version-absent',
+    'release-catalog-json',
+    'release-catalog-absent',
+    'withdrawn-json',
+    'withdrawn-absent',
     'context',
     'prerelease',
     'maintenance',
@@ -527,9 +555,19 @@ const runCli = () => {
   const unknown = Object.keys(options).filter((key) => !allowed.has(key));
   if (unknown.length > 0) fail(`Unknown arguments: ${unknown.map((key) => `--${key}`).join(', ')}`);
 
+  const fenceOptionNames = [
+    'releases-json',
+    'stable-version-file',
+    'stable-version-absent',
+    'release-catalog-json',
+    'release-catalog-absent',
+    'withdrawn-json',
+    'withdrawn-absent',
+    'context',
+  ];
   const mode = options.mode || 'artifact';
   if (mode === 'check-no-v2-stable') {
-    const allowedFenceOptions = new Set(['mode', 'releases-json', 'context']);
+    const allowedFenceOptions = new Set(['mode', ...fenceOptionNames]);
     const unexpectedFenceOptions = Object.keys(options).filter(
       (key) => !allowedFenceOptions.has(key)
     );
@@ -542,18 +580,60 @@ const runCli = () => {
     }
     const releasesJsonPath = requiredOption(options, 'releases-json');
     const releases = JSON.parse(readFileSync(releasesJsonPath, 'utf8'));
+
+    const resolveOptionalChannelFile = ({ fileKey, absentKey, readPresent }) => {
+      const hasFile = options[fileKey] !== undefined;
+      const hasAbsentOption = options[absentKey] !== undefined;
+      if (hasFile && hasAbsentOption) {
+        fail(`--${fileKey} and --${absentKey} cannot be combined`);
+      }
+      const isAbsent = booleanOption(options, absentKey, false);
+      if (hasFile) {
+        return readPresent(options[fileKey]);
+      }
+      if (isAbsent) {
+        return null;
+      }
+      fail(`--mode check-no-v2-stable requires --${fileKey} or --${absentKey}`);
+    };
+
+    const stableVersion = resolveOptionalChannelFile({
+      fileKey: 'stable-version-file',
+      absentKey: 'stable-version-absent',
+      readPresent: (filePath) => readFileSync(filePath, 'utf8'),
+    });
+    const releaseCatalog = resolveOptionalChannelFile({
+      fileKey: 'release-catalog-json',
+      absentKey: 'release-catalog-absent',
+      readPresent: (filePath) => validateReleaseCatalog(JSON.parse(readFileSync(filePath, 'utf8'))),
+    });
+    const withdrawn = resolveOptionalChannelFile({
+      fileKey: 'withdrawn-json',
+      absentKey: 'withdrawn-absent',
+      readPresent: (filePath) => validateWithdrawnList(JSON.parse(readFileSync(filePath, 'utf8'))),
+    });
+
     const context = options.context ?? 'main-recovery';
-    const result = assertNoPublishedV2StableRelease(releases, { context });
+    const result = assertNoV2GaEvidence({
+      releases,
+      stableVersion,
+      releaseCatalog,
+      withdrawn,
+      context,
+    });
     console.log(
-      `No published v2 stable release found in ${result.inspectedReleases} inspected release(s).`
+      `No v2 GA evidence found in ${result.inspectedReleases} inspected release(s) and pinned update-channel inputs.`
     );
     return;
   }
   if (mode !== 'artifact' && mode !== 'draft' && mode !== 'metadata') {
     fail('--mode must be artifact, draft, metadata, or check-no-v2-stable');
   }
-  if (options['releases-json'] !== undefined || options.context !== undefined) {
-    fail('--releases-json and --context are only valid with --mode check-no-v2-stable');
+  const usedFenceOptions = fenceOptionNames.filter((key) => options[key] !== undefined);
+  if (usedFenceOptions.length > 0) {
+    fail(
+      `${usedFenceOptions.map((key) => `--${key}`).join(', ')} only valid with --mode check-no-v2-stable`
+    );
   }
 
   const tag = requiredOption(options, 'tag');
@@ -562,6 +642,7 @@ const runCli = () => {
   const prerelease = booleanOption(options, 'prerelease');
   const maintenance = booleanOption(options, 'maintenance', false);
   const allowNoLatestRelease = booleanOption(options, 'allow-no-latest-release', false);
+  const expectedLatestState = options['expected-latest-state'] ?? null;
   const hasExpectedLatestTag = options['expected-latest-tag'] !== undefined;
   const hasExpectedLatestId = options['expected-latest-id'] !== undefined;
   if (hasExpectedLatestTag !== hasExpectedLatestId) {
@@ -591,6 +672,7 @@ const runCli = () => {
           maintenance,
           latestRelease,
           allowNoLatestRelease,
+          expectedLatestState,
           expectedLatestTag,
           expectedLatestId,
         })
@@ -605,6 +687,7 @@ const runCli = () => {
             maintenance,
             latestRelease,
             allowNoLatestRelease,
+            expectedLatestState,
             expectedLatestTag,
             expectedLatestId,
           })
@@ -618,10 +701,10 @@ const runCli = () => {
             maintenance,
             latestRelease,
             allowNoLatestRelease,
+            expectedLatestState,
             expectedLatestTag,
             expectedLatestId,
           });
-
   if (options['result-path']) {
     writeFileSync(options['result-path'], `${JSON.stringify(result, null, 2)}\n`);
   }
