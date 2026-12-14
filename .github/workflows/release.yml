@@ -81,7 +81,7 @@ jobs:
               +refs/heads/maint/1.14:refs/remotes/origin/maint/1.14
             maint_ref_present=true
           elif [ "${ls_remote_status}" -eq 2 ]; then
-            git update-ref -d refs/remotes/origin/maint/1.14 || true
+            git update-ref -d refs/remotes/origin/maint/1.14
             maint_ref_present=false
           else
             echo "Failed to query origin/maint/1.14 (git ls-remote exit ${ls_remote_status})." >&2
@@ -102,6 +102,7 @@ jobs:
           RELEASE_SHA: ${{ github.sha }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_MODE: ${{ inputs.mode }}
+          MAINT_REF_PRESENT: ${{ steps.fetch_refs.outputs.maint_ref_present }}
         run: |
           set -euo pipefail
 
@@ -131,7 +132,7 @@ jobs:
             release_tag="${EVENT_REF_NAME}"
             release_mode=tag
             dry_run=false
-            if git rev-parse --verify --quiet refs/remotes/origin/maint/1.14^{commit} >/dev/null; then
+            if [ "${MAINT_REF_PRESENT}" = "true" ] && git rev-parse --verify --quiet refs/remotes/origin/maint/1.14^{commit} >/dev/null; then
               main_sha="$(git rev-parse --verify origin/main^{commit})"
               if [ "${RELEASE_SHA}" != "${main_sha}" ] && git merge-base --is-ancestor "${RELEASE_SHA}" origin/maint/1.14; then
                 maintenance=true
