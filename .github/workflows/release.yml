@@ -54,6 +54,7 @@ jobs:
       release_mode: ${{ steps.context.outputs.release_mode }}
       dry_run: ${{ steps.context.outputs.dry_run }}
       prerelease: ${{ steps.context.outputs.prerelease }}
+      maintenance: ${{ steps.context.outputs.maintenance }}
 
     steps:
       - name: Checkout release source
@@ -63,6 +64,15 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
+      - name: Fetch protected branch refs
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin \
+            +refs/heads/main:refs/remotes/origin/main \
+            +refs/heads/dev:refs/remotes/origin/dev
+          git fetch --no-tags origin \
+            +refs/heads/maint/1.14:refs/remotes/origin/maint/1.14 || true
+
       - name: Resolve release context
         id: context
         shell: bash
@@ -70,14 +80,18 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_REF: ${{ github.ref }}
           EVENT_REF_NAME: ${{ github.ref_name }}
+          RELEASE_SHA: ${{ github.sha }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
 
+          maintenance=false
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
-            if [ "${EVENT_REF}" != "refs/heads/main" ]; then
-              echo "Release dispatch must run from main; received ${EVENT_REF}." >&2
+            if [ "${EVENT_REF}" = "refs/heads/maint/1.14" ]; then
+              maintenance=true
+            elif [ "${EVENT_REF}" != "refs/heads/main" ]; then
+              echo "Release dispatch must run from main or maint/1.14; received ${EVENT_REF}." >&2
               exit 1
             fi
             release_tag="${INPUT_VERSION}"
@@ -98,6 +112,12 @@ jobs:
             release_tag="${EVENT_REF_NAME}"
             release_mode=tag
             dry_run=false
+            if git rev-parse --verify --quiet refs/remotes/origin/maint/1.14^{commit} >/dev/null; then
+              main_sha="$(git rev-parse --verify origin/main^{commit})"
+              if [ "${RELEASE_SHA}" != "${main_sha}" ] && git merge-base --is-ancestor "${RELEASE_SHA}" origin/maint/1.14; then
+                maintenance=true
+              fi
+            fi
           fi
 
           prerelease="$(node --input-type=module - "${release_tag}" <<'NODE'
@@ -118,13 +138,7 @@ jobs:
           echo "release_mode=${release_mode}" >> "${GITHUB_OUTPUT}"
           echo "dry_run=${dry_run}" >> "${GITHUB_OUTPUT}"
           echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
-
-      - name: Fetch protected branch refs
-        run: |
-          set -euo pipefail
-          git fetch --no-tags origin \
-            +refs/heads/main:refs/remotes/origin/main \
-            +refs/heads/dev:refs/remotes/origin/dev
+          echo "maintenance=${maintenance}" >> "${GITHUB_OUTPUT}"
 
       - name: Validate release content and provenance
         env:
@@ -132,14 +146,18 @@ jobs:
           RELEASE_SHA: ${{ github.sha }}
           RELEASE_MODE: ${{ steps.context.outputs.release_mode }}
           DRY_RUN: ${{ steps.context.outputs.dry_run }}
+          MAINTENANCE: ${{ steps.context.outputs.maintenance }}
         run: |
           set -euo pipefail
           validation_args=(
             --tag "${RELEASE_TAG}"
             --sha "${RELEASE_SHA}"
-            --main-ref origin/main
-            --dev-ref origin/dev
           )
+          if [ "${MAINTENANCE}" = "true" ]; then
+            validation_args+=(--maintenance-ref origin/maint/1.14)
+          else
+            validation_args+=(--main-ref origin/main --dev-ref origin/dev)
+          fi
           if [ "${DRY_RUN}" = "true" ] || [ "${RELEASE_MODE}" = "publish" ]; then
             validation_args+=(--dry-run)
           fi
@@ -874,6 +892,8 @@ jobs:
       contents: write
       packages: write
     uses: ./.github/workflows/update-index-publish.yml
+    with:
+      maintenance: ${{ needs.preflight.outputs.maintenance == 'true' }}
     secrets: inherit
 
   notify_telegram:

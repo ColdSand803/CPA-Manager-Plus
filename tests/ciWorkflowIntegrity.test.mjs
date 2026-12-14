@@ -364,4 +364,36 @@ describe('GitHub Actions workflow integrity', () => {
     expect(dependabotConfig).toContain('target-branch: dev');
     expect(dependabotConfig).toContain('interval: weekly');
   });
+
+  it('wires maintenance and dry_run inputs in update-index-publish.yml', () => {
+    const workflowText = readWorkflow('update-index-publish.yml');
+    const parsed = parse(workflowText);
+
+    for (const trigger of ['workflow_dispatch', 'workflow_call']) {
+      const inputs = parsed.on[trigger].inputs;
+      expect(inputs.maintenance).toMatchObject({ type: 'boolean', default: false });
+      expect(inputs.dry_run).toMatchObject({ type: 'boolean', default: false });
+    }
+
+    const publishJob = jobBlock(workflowText, 'publish');
+    expect(publishJob).toContain('MAINTENANCE_MODE: ${{ inputs.maintenance }}');
+    expect(publishJob).toContain('DRY_RUN: ${{ inputs.dry_run }}');
+    expect(publishJob).toContain('publish_args+=(--maintenance)');
+    expect(publishJob).toContain('publish_args+=(--dry-run)');
+    expect(publishJob).toContain('node bin/release/publish-update-index.mjs');
+  });
+
+  it('wires maint/1.14 protected maintenance source in release.yml', () => {
+    const workflowText = readWorkflow('release.yml');
+    const preflightJob = jobBlock(workflowText, 'preflight');
+    const publishIndexJob = jobBlock(workflowText, 'publish_update_index');
+
+    expect(preflightJob).toContain('+refs/heads/maint/1.14:refs/remotes/origin/maint/1.14 || true');
+    expect(preflightJob).toContain('refs/heads/maint/1.14');
+    expect(preflightJob).toContain('--maintenance-ref origin/maint/1.14');
+    expect(preflightJob).toContain('--main-ref origin/main --dev-ref origin/dev');
+    expect(publishIndexJob).toContain(
+      "maintenance: ${{ needs.preflight.outputs.maintenance == 'true' }}"
+    );
+  });
 });

@@ -11,6 +11,12 @@ const prereleaseIdentifier = String.raw`(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)
 const releaseTagPattern = new RegExp(
   String.raw`^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(${prereleaseIdentifier}(?:\.${prereleaseIdentifier})*))?$`
 );
+const v114MaintenanceTagPattern = /^v1\.14\.(0|[1-9]\d*)$/;
+const authorizedMaintenanceRefs = new Set([
+  'origin/maint/1.14',
+  'refs/remotes/origin/maint/1.14',
+  'refs/heads/maint/1.14',
+]);
 const htmlEntityPattern = /&(?:amp|lt|gt|quot|#[0-9]+|#[xX][0-9A-Fa-f]+);/y;
 
 const runGit = (args) =>
@@ -220,11 +226,43 @@ export const validateReleaseTopology = ({
   sha,
   mainRef = 'origin/main',
   devRef = 'origin/dev',
+  maintenanceRef = '',
   requireTagRef = true,
   git = runGit,
 }) => {
   parseReleaseTag(tag);
   const candidateSha = sha || resolveCommit(git, 'HEAD');
+
+  if (maintenanceRef) {
+    if (!v114MaintenanceTagPattern.test(tag)) {
+      fail(
+        `Maintenance source ${maintenanceRef} is only authorized for canonical stable v1.14.z tags; received ${tag}`
+      );
+    }
+    if (!authorizedMaintenanceRefs.has(maintenanceRef)) {
+      fail(
+        `Unauthorized maintenance source ref: ${maintenanceRef}; expected origin/maint/1.14`
+      );
+    }
+    const maintenanceSha = resolveCommit(git, maintenanceRef);
+    if (requireTagRef && resolveCommit(git, `refs/tags/${tag}`) !== candidateSha) {
+      fail(`Tag ${tag} does not point to the candidate release commit ${candidateSha}`);
+    }
+    try {
+      git(['merge-base', '--is-ancestor', candidateSha, maintenanceSha]);
+    } catch {
+      fail(
+        `Candidate ${candidateSha} is not an ancestor of ${maintenanceRef} (${maintenanceSha})`
+      );
+    }
+    return {
+      tag,
+      candidateSha,
+      maintenanceRef,
+      maintenanceSha,
+    };
+  }
+
   const mainSha = resolveCommit(git, mainRef);
   const devSha = resolveCommit(git, devRef);
 
@@ -313,6 +351,7 @@ const runCli = () => {
           sha: options.sha,
           mainRef: options.mainRef || 'origin/main',
           devRef: options.devRef || 'origin/dev',
+          maintenanceRef: options.maintenanceRef || '',
           requireTagRef: !options.dryRun,
         });
     console.log(
